@@ -41,12 +41,16 @@ target_link_libraries(chapter-editor PRIVATE
     PkgConfig::MPV
     Threads::Threads
 )
+if(WIN32)
+    # CommandLineToArgvW (UTF-8 command line on Windows).
+    target_link_libraries(chapter-editor PRIVATE shell32)
+endif()
 
 install(TARGETS chapter-editor RUNTIME DESTINATION bin)
 
 include(CTest)
 if(BUILD_TESTING)
     add_executable(test_chapters tests/test_chapters.cpp)
-    target_link_libraries(test_chapters PRIVATE chapter_core)
+    target_link_libraries(test_chapters PRIVATE chapter_core Threads::Threads)
     add_test(NAME chapter_unit_tests COMMAND test_chapters)
 endif()

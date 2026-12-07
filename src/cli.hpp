@@ -3,7 +3,7 @@
 
 #include <string>
 
-constexpr const char* kAppVersion = "2.0";
+constexpr const char* kAppVersion = "2.1";
 
 struct CliOptions {
     std::string inputFile;
@@ -11,6 +11,7 @@ struct CliOptions {
     std::string chaptersXml;
     std::string loadXml;
     std::string defaultLang = "eng";
+    std::string hwdec = "auto-safe";
     bool explicitChaptersXml = false;
     bool overwrite = false;
     bool showHelp = false;
@@ -21,9 +22,6 @@ void printUsage(const char* argv0);
 
 // Parses command-line arguments and fills in default output paths next to the input file.
 bool parseArgs(int argc, char* argv[], CliOptions& opts, std::string& errorMsg);
-
-// Returns true if both paths refer to the same file (existing or not yet created).
-bool pathsReferToSameFile(const std::string& a, const std::string& b);
 
 // Rejects option combinations where saving would overwrite the source video or another output.
 bool validateOutputPaths(const CliOptions& opts, std::string& errorMsg);

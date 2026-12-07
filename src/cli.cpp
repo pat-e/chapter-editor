@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "process.hpp"
 
 #include <filesystem>
 #include <iostream>
@@ -14,6 +15,10 @@ void printUsage(const char* argv0) {
               << "      --load-xml <file>   Auto-load & merge chapters from XML on startup\n"
               << "      --lang <code>       Default ISO 639-2 language code (default: eng)\n"
               << "      --overwrite         Overwrite existing XML / output MKV without asking\n"
+              << "      --hwdec <mode>      Hardware decoding (default: auto-safe). Examples:\n"
+              << "                            auto-safe, auto-copy-safe, vaapi (Intel/AMD),\n"
+              << "                            nvdec (NVIDIA), vulkan (Vulkan Video, any GPU),\n"
+              << "                            d3d11va (Windows), videotoolbox (macOS), no\n"
               << "  -h, --help              Show this help message and exit\n"
               << "  -v, --version           Show version and exit\n\n"
               << "Controls (in mpv window):\n"
@@ -93,6 +98,18 @@ bool parseArgs(int argc, char* argv[], CliOptions& opts, std::string& errorMsg) 
             }
             continue;
         }
+        if (!stopFlags && arg == "--hwdec") {
+            if (i + 1 >= argc) {
+                errorMsg = "Missing argument after --hwdec";
+                return false;
+            }
+            opts.hwdec = argv[++i];
+            if (opts.hwdec.empty()) {
+                errorMsg = "Hardware decoding mode cannot be empty (use 'no' to disable it).";
+                return false;
+            }
+            continue;
+        }
         if (!stopFlags && arg == "--overwrite") {
             opts.overwrite = true;
             continue;
@@ -113,39 +130,21 @@ bool parseArgs(int argc, char* argv[], CliOptions& opts, std::string& errorMsg) 
         return false;
     }
 
-    std::filesystem::path inPath(opts.inputFile);
+    // Paths are UTF-8 throughout (also on Windows, see main()), so convert explicitly.
+    std::filesystem::path inPath = pathFromUtf8(opts.inputFile);
     std::filesystem::path parent = inPath.parent_path();
-    std::string stem = inPath.stem().string();
+    std::string stem = pathToUtf8(inPath.stem());
     if (stem.empty()) stem = "video";
 
     if (opts.outputMkv.empty()) {
-        std::filesystem::path defOut = stem + "_chaptered.mkv";
-        opts.outputMkv = (parent.empty() ? defOut : (parent / defOut)).string();
+        std::filesystem::path defOut = pathFromUtf8(stem + "_chaptered.mkv");
+        opts.outputMkv = pathToUtf8(parent.empty() ? defOut : (parent / defOut));
     }
     if (opts.chaptersXml.empty()) {
-        std::filesystem::path defXml = stem + "_chapters.xml";
-        opts.chaptersXml = (parent.empty() ? defXml : (parent / defXml)).string();
+        std::filesystem::path defXml = pathFromUtf8(stem + "_chapters.xml");
+        opts.chaptersXml = pathToUtf8(parent.empty() ? defXml : (parent / defXml));
     }
     return true;
-}
-
-bool pathsReferToSameFile(const std::string& a, const std::string& b) {
-    std::error_code ec;
-    const std::filesystem::path pa(a);
-    const std::filesystem::path pb(b);
-    if (std::filesystem::exists(pa, ec) && std::filesystem::exists(pb, ec)) {
-        // Handles hard links, symlinks and case-insensitive filesystems.
-        bool same = std::filesystem::equivalent(pa, pb, ec);
-        if (!ec) return same;
-    }
-    std::error_code ecA;
-    std::error_code ecB;
-    const std::filesystem::path ca = std::filesystem::weakly_canonical(pa, ecA);
-    const std::filesystem::path cb = std::filesystem::weakly_canonical(pb, ecB);
-    if (ecA || ecB) {
-        return pa.lexically_normal() == pb.lexically_normal();
-    }
-    return ca == cb;
 }
 
 bool validateOutputPaths(const CliOptions& opts, std::string& errorMsg) {

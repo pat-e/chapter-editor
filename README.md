@@ -2,11 +2,11 @@
 
 MKV Chapter Editor is an ultra-lightweight, specialized tool designed for one purpose: precisely scrubbing through video files to define, edit, and export Matroska chapter markers without altering the original file (or optionally patching chapters in-place when requested) and without requiring complex video editing software.
 
-Under the hood, it uses the highly robust `libmpv` engine for fast visual rendering, audio playback for seeking cues, and smart keyframe seeking, intentionally disabling subtitles to maximize performance. It utilizes safe hardware decoding, exports standard Matroska XML files, and integrates directly with `mkvmerge` (lossless remux) and `mkvpropedit` (optional fast in-place chapter update).
+Under the hood, it uses the highly robust `libmpv` engine for fast visual rendering, audio playback for seeking cues, and smart keyframe seeking, intentionally disabling subtitles to maximize performance. It uses hardware decoding (automatic by default, selectable with `--hwdec`), exports standard Matroska XML files, and integrates directly with `mkvmerge` (lossless remux) and `mkvpropedit` (optional fast in-place chapter update).
 
 ## Features
 
-* **Smart Auto-Loading:** Automatically reads and preserves existing chapters (including custom names) already present in the source video.
+* **Smart Auto-Loading:** Automatically reads and preserves existing chapters (including custom names and, via `mkvextract`, their languages) already present in the source video.
 * **Precision Navigation:** Step frame-by-frame or jump cleanly to the next/previous Keyframe (I-frame), even across long GOP intervals.
 * **In-Window Chapter Editing:** Create, remove, move, undo/redo, and rename chapter titles right inside the video window (titles can use any language/script your keyboard produces).
 * **Live OSD & Chapter List:** Top-left OSD displays current frame, timestamp, active chapter, unsaved indicator, action feedback, and a toggleable chapter list.
@@ -37,7 +37,7 @@ If compiling manually, you will need:
 * A C++17 compiler (`g++`, `clang++`, or MSVC)
 * `cmake` (>= 3.16) and `pkg-config`
 * `libmpv` development headers (`libmpv-dev` on Debian/Ubuntu, `mpv` on Arch/Homebrew, `mpv-devel` on Fedora via [RPM Fusion](https://rpmfusion.org/) or openSUSE)
-* **Optional runtime tools:** `mkvtoolnix` (`mkvmerge` for remuxing with `X`, `mkvpropedit` for in-place patching with `P`). XML editing and export (`S`) work even without MKVToolNix installed.
+* **Optional runtime tools:** `mkvtoolnix` (`mkvmerge` for remuxing with `X`, `mkvpropedit` for in-place patching with `P`, `mkvextract` for keeping existing chapter languages). They are found next to the executable, on `PATH`, or on Windows in the default MKVToolNix install folder. XML editing and export (`S`) work even without MKVToolNix installed.
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -53,7 +53,7 @@ Launch the compiled `chapter-editor` executable with the target video file:
 ./chapter-editor [options] /path/to/your/video.mkv
 ```
 
-By default, outputs are placed next to the input video as `<video>_chapters.xml` and `<video>_chaptered.mkv`. Existing files prompt for confirmation before overwriting unless `--overwrite` is passed. Output paths that point at the input video itself are rejected. XML files are written atomically (temporary file + rename), so an interrupted save never leaves a truncated file behind.
+By default, outputs are placed next to the input video as `<video>_chapters.xml` and `<video>_chaptered.mkv`. Existing files prompt for confirmation before overwriting unless `--overwrite` is passed. Output paths that point at the input video itself are rejected. XML files are written atomically (temporary file + rename), so an interrupted save never leaves a truncated file behind. If a remux fails or is interrupted with `Ctrl+C`, the incomplete output MKV is deleted; an in-place patch (`P`) is always allowed to finish so the source file is never left half-written. File names with non-ASCII characters (e.g. `Æon Flux.mkv`, `日本語.mkv`) are supported on all platforms.
 
 ### Command-Line Options
 
@@ -62,6 +62,7 @@ By default, outputs are placed next to the input video as `<video>_chapters.xml`
 * `--load-xml <file>`: Automatically load and merge chapters from an XML file on startup.
 * `--lang <code>`: Default ISO 639-2 chapter language code (default: `eng`).
 * `--overwrite`: Overwrite existing XML / output MKV without confirmation prompt.
+* `--hwdec <mode>`: Hardware decoding mode passed to mpv (default: `auto-safe`). Useful values: `auto-safe` (picks VA-API on Intel/AMD, NVDEC on NVIDIA, D3D11VA on Windows, VideoToolbox on macOS), `auto-copy-safe` (most compatible), `vaapi` (Intel / AMD via Mesa), `nvdec` (NVIDIA), `vulkan` (Vulkan Video on AMD / Intel / NVIDIA, no ROCm needed), `d3d11va` (Windows), `videotoolbox` (macOS), `no` (software decoding).
 * `-h, --help`: Print usage and exit.
 * `-v, --version`: Print version and exit.
 

@@ -24,6 +24,14 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
 namespace {
 
 constexpr double kRemoveToleranceSec = 0.5;
@@ -303,6 +311,9 @@ public:
         return activeKind_;
     }
 
+    // Asks the running tool to stop (it is terminated); the completion reports `cancelled`.
+    void cancel() { cancel_.store(true); }
+
     // Last progress percentage reported by the tool, or -1 if none yet.
     int progressPercent() const { return progress_.load(); }
 
@@ -322,6 +333,7 @@ public:
         finishedReady_ = false;
         activeKind_ = kind;
         progress_.store(-1);
+        cancel_.store(false);
 
         worker_ = std::thread([this, ctx, kind, args = std::move(cmdArgs),
                                target = std::move(outputTarget), zeroChapters, chapterRevision,
@@ -350,7 +362,7 @@ public:
                     diagnostic = line;
                 }
             };
-            ProcessResult res = runProcess(args, false, onLine);
+            ProcessResult res = runProcess(args, false, onLine, &cancel_);
             if (progressLineOpen) std::cout << "\n";
             std::cout.flush();
             {
@@ -403,6 +415,7 @@ private:
     JobKind activeKind_ = JobKind::Remux;
     JobCompletion completion_;
     std::atomic<int> progress_{-1};
+    std::atomic<bool> cancel_{false};
 };
 
 std::string assColorWrap(const char* bgrHex, const std::string& safeEscapedText) {
@@ -420,8 +433,13 @@ const char* notifyColorHex(NotifyLevel lvl) {
     }
 }
 
+// File name part of a UTF-8 path, as UTF-8.
+std::string fileNameOf(const std::string& utf8Path) {
+    return pathToUtf8(pathFromUtf8(utf8Path).filename());
+}
+
 bool hasMatroskaExtension(const std::string& pathStr) {
-    std::string ext = std::filesystem::path(pathStr).extension().string();
+    std::string ext = pathToUtf8(pathFromUtf8(pathStr).extension());
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
@@ -574,6 +592,29 @@ std::string buildOsdMessage(const ChapterManager& manager,
 } // namespace
 
 int main(int argc, char* argv[]) {
+#ifdef _WIN32
+    // The narrow argv uses the ANSI code page and mangles non-ASCII file names; rebuild it as UTF-8
+    // from the wide command line. Console output is switched to UTF-8 to match.
+    std::vector<std::string> utf8Args;
+    std::vector<char*> utf8Argv;
+    {
+        int wargc = 0;
+        if (LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc)) {
+            for (int i = 0; i < wargc; ++i) {
+                const int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
+                std::string arg(len > 0 ? static_cast<size_t>(len - 1) : 0, '\0');
+                if (len > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, arg.data(), len, nullptr, nullptr);
+                utf8Args.push_back(std::move(arg));
+            }
+            LocalFree(wargv);
+            for (std::string& a : utf8Args) utf8Argv.push_back(a.data());
+            utf8Argv.push_back(nullptr);
+            argc = wargc;
+            argv = utf8Argv.data();
+        }
+    }
+    SetConsoleOutputCP(CP_UTF8);
+#endif
     CliOptions opts;
     std::string argError;
     if (!parseArgs(argc, argv, opts, argError)) {
@@ -595,7 +636,7 @@ int main(int argc, char* argv[]) {
     }
 
     std::error_code fsEc;
-    std::filesystem::path inPath(opts.inputFile);
+    const std::filesystem::path inPath = pathFromUtf8(opts.inputFile);
     if (!std::filesystem::exists(inPath, fsEc)) {
         std::cerr << "Error: File does not exist: " << opts.inputFile << "\n";
         return 1;
@@ -609,7 +650,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     {
-        std::ifstream fileCheck(opts.inputFile, std::ios::binary);
+        std::ifstream fileCheck(inPath, std::ios::binary);
         if (!fileCheck.good()) {
             std::cerr << "Error: Could not read file: " << opts.inputFile << "\n";
             return 1;
@@ -621,6 +662,7 @@ int main(int argc, char* argv[]) {
 
     const std::optional<std::string> mkvmergeExec = findToolExecutable("mkvmerge");
     const std::optional<std::string> mkvpropeditExec = findToolExecutable("mkvpropedit");
+    const std::optional<std::string> mkvextractExec = findToolExecutable("mkvextract");
     if (!mkvmergeExec) {
         std::cerr << "Warning: 'mkvmerge' not found in executable directory or PATH.\n"
                   << "  Editing and XML export (S) will work, but remuxing (X) is unavailable.\n";
@@ -646,7 +688,7 @@ int main(int argc, char* argv[]) {
     mpv_set_option_string(ctx, "osd-margin-x", "10");
     mpv_set_option_string(ctx, "osd-margin-y", "10");
     mpv_set_option_string(ctx, "keep-open", "yes");
-    mpv_set_option_string(ctx, "hwdec", "auto-safe");
+    mpv_set_option_string(ctx, "hwdec", opts.hwdec.c_str());
 
     if (mpv_initialize(ctx) < 0) {
         std::cerr << "Fatal: mpv initialization failed.\n";
@@ -714,7 +756,7 @@ int main(int argc, char* argv[]) {
     auto hasUnsavedChanges = [&]() { return manager.revision() != savedRevision; };
 
     auto quoteFileName = [](const std::string& path) {
-        return "'" + std::filesystem::path(path).filename().string() + "'";
+        return "'" + fileNameOf(path) + "'";
     };
 
     auto resolveChapterTargetIndex = [&](double timeSec) -> int {
@@ -740,7 +782,7 @@ int main(int argc, char* argv[]) {
         if (notifyOnSuccess) {
             setNotify(NotifyLevel::Success,
                       "Saved " + std::to_string(manager.chapters().size()) + " chapters to " +
-                          std::filesystem::path(opts.chaptersXml).filename().string());
+                          fileNameOf(opts.chaptersXml));
         }
         return true;
     };
@@ -752,6 +794,19 @@ int main(int argc, char* argv[]) {
         }
 
         const char* opName = (done.kind == JobKind::Patch) ? "In-place patch" : "Remux";
+        const bool failed = !done.proc.launched || done.proc.cancelled || done.proc.exitCode > 1;
+        if (failed && done.kind == JobKind::Remux) {
+            // Never leave a truncated MKV behind (the output is never the input, see validateOutputPaths).
+            std::error_code ec;
+            if (std::filesystem::remove(pathFromUtf8(done.outputTarget), ec)) {
+                std::cerr << "Removed incomplete output " << done.outputTarget << "\n";
+            }
+        }
+        if (done.proc.cancelled) {
+            std::cerr << opName << " cancelled.\n";
+            setNotify(NotifyLevel::Warning, std::string(opName) + " cancelled.");
+            return;
+        }
         if (!done.proc.launched) {
             std::cerr << "Error: Failed to launch MKVToolNix tool for " << opName << ".\n";
             setNotify(NotifyLevel::Error, std::string(opName) + " failed: could not launch executable.");
@@ -773,7 +828,7 @@ int main(int argc, char* argv[]) {
             std::cout << "SUCCESS: " << opName << " completed (" << done.outputTarget << ")\n";
             std::string msg = std::string(opName) + " complete";
             if (done.zeroChapters) msg += " (0 chapters)";
-            msg += ": " + std::filesystem::path(done.outputTarget).filename().string();
+            msg += ": " + fileNameOf(done.outputTarget);
             setNotify(NotifyLevel::Success, msg);
         } else if (done.proc.exitCode == 1) {
             // mkvmerge and mkvpropedit use exit code 1 for success with warnings.
@@ -863,8 +918,28 @@ int main(int argc, char* argv[]) {
             osdDirty = true;
 
             std::vector<Chapter> loaded;
+            // mkvextract keeps the chapter languages (mpv only exposes times and titles), so an
+            // export does not silently replace them with --lang.
+            bool loadedViaMkvextract = false;
+            if (mkvextractExec && hasMatroskaExtension(opts.inputFile)) {
+                const std::filesystem::path tmp = makeTempFilePath("chapter_editor_extract_", ".xml");
+                const ProcessResult res =
+                    runProcess({*mkvextractExec, opts.inputFile, "chapters", pathToUtf8(tmp)}, true);
+                std::error_code ec;
+                if (res.launched && res.exitCode <= 1) {
+                    if (std::filesystem::exists(tmp, ec) && std::filesystem::file_size(tmp, ec) > 0) {
+                        int xmlCount = 0;
+                        std::string err;
+                        loadedViaMkvextract = loadXML(loaded, pathToUtf8(tmp), xmlCount, err);
+                        if (!loadedViaMkvextract) loaded.clear();
+                    } else {
+                        loadedViaMkvextract = true;  // The file has no chapters.
+                    }
+                }
+                std::filesystem::remove(tmp, ec);
+            }
             double count = 0;
-            if (mpv_get_property(ctx, "chapter-list/count", MPV_FORMAT_DOUBLE, &count) >= 0) {
+            if (!loadedViaMkvextract && mpv_get_property(ctx, "chapter-list/count", MPV_FORMAT_DOUBLE, &count) >= 0) {
                 int n = static_cast<int>(count);
                 for (int i = 0; i < n; ++i) {
                     std::string timeProp = "chapter-list/" + std::to_string(i) + "/time";
@@ -1254,7 +1329,7 @@ int main(int argc, char* argv[]) {
                     continue;
                 }
                 std::error_code ec;
-                bool exists = std::filesystem::exists(opts.chaptersXml, ec);
+                bool exists = std::filesystem::exists(pathFromUtf8(opts.chaptersXml), ec);
                 if (exists && !opts.overwrite && !xmlOwnedBySession &&
                     confirmAction != ConfirmAction::OverwriteXml) {
                     confirmAction = ConfirmAction::OverwriteXml;
@@ -1267,7 +1342,7 @@ int main(int argc, char* argv[]) {
             } else if (action == "load-chapters") {
                 std::string sourceXml = opts.chaptersXml;
                 std::error_code ec;
-                if (!std::filesystem::exists(sourceXml, ec) && !opts.explicitChaptersXml &&
+                if (!std::filesystem::exists(pathFromUtf8(sourceXml), ec) && !opts.explicitChaptersXml &&
                     std::filesystem::exists("chapters.xml", ec)) {
                     sourceXml = "chapters.xml";
                 }
@@ -1292,7 +1367,7 @@ int main(int argc, char* argv[]) {
                 } else {
                     setNotify(NotifyLevel::Success,
                               "Merged " + std::to_string(loadedCount) + " chapters from " +
-                                  std::filesystem::path(sourceXml).filename().string());
+                                  fileNameOf(sourceXml));
                 }
             } else if (action == "export-and-remux") {
                 if (!mkvmergeExec) {
@@ -1306,10 +1381,10 @@ int main(int argc, char* argv[]) {
 
                 const bool zeroChapters = manager.chapters().empty();
                 std::error_code ec;
-                const bool mkvNeedsConfirm = std::filesystem::exists(opts.outputMkv, ec) &&
+                const bool mkvNeedsConfirm = std::filesystem::exists(pathFromUtf8(opts.outputMkv), ec) &&
                                              !opts.overwrite && !mkvOwnedBySession;
                 // X also saves the XML, so an existing foreign XML needs the same confirmation as S.
-                const bool xmlNeedsConfirm = !zeroChapters && std::filesystem::exists(opts.chaptersXml, ec) &&
+                const bool xmlNeedsConfirm = !zeroChapters && std::filesystem::exists(pathFromUtf8(opts.chaptersXml), ec) &&
                                              !opts.overwrite && !xmlOwnedBySession;
                 if ((mkvNeedsConfirm || xmlNeedsConfirm) && confirmAction != ConfirmAction::OverwriteMkv) {
                     confirmAction = ConfirmAction::OverwriteMkv;
@@ -1335,12 +1410,12 @@ int main(int argc, char* argv[]) {
                     // change or truncate the file it is reading.
                     snapshotXml = makeTempFilePath("chapter_editor_remux_", ".xml");
                     std::string err;
-                    if (!exportXML(manager.chapters(), snapshotXml.string(), opts.defaultLang, err)) {
+                    if (!exportXML(manager.chapters(), pathToUtf8(snapshotXml), opts.defaultLang, err)) {
                         setNotify(NotifyLevel::Error, err);
                         continue;
                     }
                     cmd = {*mkvmergeExec, "-o", opts.outputMkv,
-                           "--chapters", snapshotXml.string(),
+                           "--chapters", pathToUtf8(snapshotXml),
                            "--no-chapters", opts.inputFile};
                 }
 
@@ -1379,11 +1454,11 @@ int main(int argc, char* argv[]) {
                 } else {
                     tmpXml = makeTempFilePath("chapter_editor_patch_", ".xml");
                     std::string err;
-                    if (!exportXML(manager.chapters(), tmpXml.string(), opts.defaultLang, err)) {
+                    if (!exportXML(manager.chapters(), pathToUtf8(tmpXml), opts.defaultLang, err)) {
                         setNotify(NotifyLevel::Error, err);
                         continue;
                     }
-                    cmd = {*mkvpropeditExec, opts.inputFile, "--chapters", tmpXml.string()};
+                    cmd = {*mkvpropeditExec, opts.inputFile, "--chapters", pathToUtf8(tmpXml)};
                 }
 
                 std::cout << "Starting background in-place patch on '" << opts.inputFile << "'...\n";
@@ -1397,6 +1472,15 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if (g_interrupted.load() && job.isRunning()) {
+        if (job.activeKind() == JobKind::Remux) {
+            std::cerr << "\nInterrupted: stopping the running remux...\n";
+            job.cancel();
+        } else {
+            // Killing mkvpropedit mid-write could damage the source file.
+            std::cerr << "\nInterrupted: waiting for the in-place patch to finish...\n";
+        }
+    }
     job.joinIfDoneOrWait();
     JobCompletion trailing;
     if (job.checkFinished(trailing)) {

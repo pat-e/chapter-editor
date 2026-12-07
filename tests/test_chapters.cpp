@@ -2,6 +2,9 @@
 #include "cli.hpp"
 #include "process.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -341,6 +344,23 @@ void testCliParsing() {
     CHECK(opts.overwrite && opts.explicitChaptersXml);
 
     opts = CliOptions{};
+    CHECK(parse({"a.mkv"}, opts, err));
+    CHECK_EQ(opts.hwdec, std::string("auto-safe"));
+    opts = CliOptions{};
+    CHECK(parse({"--hwdec", "vaapi", "a.mkv"}, opts, err));
+    CHECK_EQ(opts.hwdec, std::string("vaapi"));
+    opts = CliOptions{};
+    CHECK(!parse({"a.mkv", "--hwdec"}, opts, err));
+    opts = CliOptions{};
+    CHECK(!parse({"--hwdec", "", "a.mkv"}, opts, err));
+
+    // Default outputs keep non-ASCII names intact.
+    opts = CliOptions{};
+    CHECK(parse({"\xC3\x86on Flux \xE2\x98\x85.mkv"}, opts, err));
+    CHECK_EQ(opts.outputMkv, std::string("\xC3\x86on Flux \xE2\x98\x85_chaptered.mkv"));
+    CHECK_EQ(opts.chaptersXml, std::string("\xC3\x86on Flux \xE2\x98\x85_chapters.xml"));
+
+    opts = CliOptions{};
     CHECK(!parse({}, opts, err));
     CHECK(!parse({"a.mkv", "b.mkv"}, opts, err));
     opts = CliOptions{};
@@ -388,6 +408,34 @@ void testProgressParsing() {
     CHECK(!parseProgressPercent("%", pct));
 }
 
+void testUnicodePaths() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("chapter_editor_paths_" + randomToken());
+    std::filesystem::create_directories(dir);
+    const std::string video = pathToUtf8(dir / "v.mkv");
+    { std::ofstream(pathFromUtf8(video)) << "x"; }
+    CHECK(pathsReferToSameFile(video, pathToUtf8(dir / "." / "v.mkv")));
+    CHECK(pathsReferToSameFile(pathToUtf8(dir / "new.mkv"), pathToUtf8(dir / "sub" / ".." / "new.mkv")));
+    CHECK(!pathsReferToSameFile(video, pathToUtf8(dir / "v_chaptered.mkv")));
+
+    // Non-ASCII file names round-trip through the UTF-8 helpers.
+    const std::string unicodeName = pathToUtf8(dir / pathFromUtf8("Caf\xC3\xA9 \xE2\x98\x85.xml"));
+    std::vector<Chapter> chaps = {{1.0, "\xD0\x96", "jpn"}};
+    std::string err;
+    CHECK(exportXML(chaps, unicodeName, "eng", err));
+    std::vector<Chapter> back;
+    int count = 0;
+    CHECK(loadXML(back, unicodeName, count, err));
+    CHECK_EQ(count, 1);
+    if (back.size() == 1) {
+        CHECK_EQ(back[0].title, std::string("\xD0\x96"));
+        CHECK_EQ(back[0].language, std::string("jpn"));  // Per-chapter language wins over the default.
+    }
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 void testProcessExecution() {
     ProcessResult missing = runProcess({"definitely_nonexistent_binary_999999"}, true);
     CHECK(!missing.launched);
@@ -430,6 +478,20 @@ void testProcessExecution() {
     ProcessResult missingCap = runProcess({"definitely_nonexistent_binary_999999"}, false,
                                           [](const std::string&, bool) {});
     CHECK(!missingCap.launched);
+
+    // Raising the cancel flag terminates a running tool promptly.
+    std::atomic<bool> cancel{false};
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread canceller([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        cancel.store(true);
+    });
+    ProcessResult cancelled = runProcess({"/bin/sh", "-c", "echo started; sleep 30"}, false,
+                                         [](const std::string&, bool) {}, &cancel);
+    canceller.join();
+    CHECK(cancelled.launched);
+    CHECK(cancelled.cancelled);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10));
 #endif
 }
 
@@ -443,6 +505,7 @@ int main() {
     testRevisionsAndNoOpEdits();
     testMergeAndAtomicExport();
     testCliParsing();
+    testUnicodePaths();
     testProgressParsing();
     testProcessExecution();
 
