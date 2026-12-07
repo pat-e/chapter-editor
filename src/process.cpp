@@ -1,6 +1,10 @@
 #include "process.hpp"
 
+#include <atomic>
 #include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <random>
 #include <vector>
 
 #ifdef _WIN32
@@ -9,15 +13,47 @@
 #else
 #include <fcntl.h>
 #include <limits.h>
+#include <spawn.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
+extern char** environ;
 #endif
 
 namespace {
+
+// Splits a byte stream into lines on '\n' or '\r' and forwards non-empty lines.
+class LineSplitter {
+public:
+    explicit LineSplitter(const OutputLineCallback& cb) : cb_(cb) {}
+
+    void feed(const char* data, size_t len) {
+        for (size_t i = 0; i < len; ++i) {
+            const char c = data[i];
+            if (c == '\n' || c == '\r') {
+                emit(c == '\r');
+            } else {
+                pending_.push_back(c);
+            }
+        }
+    }
+
+    void finish() { emit(false); }
+
+private:
+    void emit(bool endedWithCR) {
+        if (!pending_.empty()) {
+            cb_(pending_, endedWithCR);
+            pending_.clear();
+        }
+    }
+
+    const OutputLineCallback& cb_;
+    std::string pending_;
+};
 
 #ifdef _WIN32
 std::wstring utf8ToWide(const std::string& s) {
@@ -101,11 +137,14 @@ std::filesystem::path getExecutableDir() {
 #endif
 }
 
-ProcessResult runProcess(const std::vector<std::string>& args, bool suppressOutput) {
+ProcessResult runProcess(const std::vector<std::string>& args,
+                         bool suppressOutput,
+                         const OutputLineCallback& onOutputLine) {
     ProcessResult result;
     if (args.empty() || args[0].empty()) {
         return result;
     }
+    const bool capture = static_cast<bool>(onOutputLine);
 
 #ifdef _WIN32
     std::wstring cmdLine;
@@ -116,25 +155,34 @@ ProcessResult runProcess(const std::vector<std::string>& args, bool suppressOutp
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
-    HANDLE nulHandle = INVALID_HANDLE_VALUE;
+    HANDLE childOut = INVALID_HANDLE_VALUE;  // Inheritable handle given to the child as stdout/stderr.
+    HANDLE readPipe = INVALID_HANDLE_VALUE;  // Our end of the capture pipe.
 
-    if (suppressOutput) {
-        SECURITY_ATTRIBUTES sa{};
-        sa.nLength = sizeof(sa);
-        sa.bInheritHandle = TRUE;
-        nulHandle = CreateFileW(L"NUL",
-                                GENERIC_WRITE,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                &sa,
-                                OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL,
-                                nullptr);
-        if (nulHandle != INVALID_HANDLE_VALUE) {
-            si.dwFlags |= STARTF_USESTDHANDLES;
-            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-            si.hStdOutput = nulHandle;
-            si.hStdError = nulHandle;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    if (capture) {
+        HANDLE writePipe = INVALID_HANDLE_VALUE;
+        if (CreatePipe(&readPipe, &writePipe, &sa, 0)) {
+            SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+            childOut = writePipe;
+        } else {
+            readPipe = INVALID_HANDLE_VALUE;
         }
+    } else if (suppressOutput) {
+        childOut = CreateFileW(L"NUL",
+                               GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               &sa,
+                               OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL,
+                               nullptr);
+    }
+    if (childOut != INVALID_HANDLE_VALUE) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = childOut;
+        si.hStdError = childOut;
     }
 
     PROCESS_INFORMATION pi{};
@@ -145,22 +193,34 @@ ProcessResult runProcess(const std::vector<std::string>& args, bool suppressOutp
                              mutableCmd.data(),
                              nullptr,
                              nullptr,
-                             suppressOutput && (nulHandle != INVALID_HANDLE_VALUE) ? TRUE : FALSE,
+                             childOut != INVALID_HANDLE_VALUE ? TRUE : FALSE,
                              0,
                              nullptr,
                              nullptr,
                              &si,
                              &pi);
 
-    if (nulHandle != INVALID_HANDLE_VALUE) {
-        CloseHandle(nulHandle);
+    // Close our copy of the child's write end so ReadFile sees EOF once the child exits.
+    if (childOut != INVALID_HANDLE_VALUE) {
+        CloseHandle(childOut);
     }
 
     if (!ok) {
+        if (readPipe != INVALID_HANDLE_VALUE) CloseHandle(readPipe);
         return result;
     }
 
     result.launched = true;
+    if (readPipe != INVALID_HANDLE_VALUE) {
+        LineSplitter splitter(onOutputLine);
+        char buf[4096];
+        DWORD n = 0;
+        while (ReadFile(readPipe, buf, sizeof(buf), &n, nullptr) && n > 0) {
+            splitter.feed(buf, n);
+        }
+        splitter.finish();
+        CloseHandle(readPipe);
+    }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD exitCode = 0;
     if (GetExitCodeProcess(pi.hProcess, &exitCode)) {
@@ -170,67 +230,67 @@ ProcessResult runProcess(const std::vector<std::string>& args, bool suppressOutp
     CloseHandle(pi.hThread);
     return result;
 #else
-    int errPipe[2] = {-1, -1};
-    if (pipe(errPipe) != 0) {
+    // Build argv before spawning. posix_spawn (unlike fork+exec in a multithreaded process)
+    // never runs our allocator in the child, and avoids copying mpv's large address space.
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const std::string& a : args) {
+        argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+
+    int outPipe[2] = {-1, -1};
+    if (capture) {
+#ifdef __linux__
+        if (pipe2(outPipe, O_CLOEXEC) != 0) return result;
+#else
+        if (pipe(outPipe) != 0) return result;
+        fcntl(outPipe[0], F_SETFD, FD_CLOEXEC);
+        fcntl(outPipe[1], F_SETFD, FD_CLOEXEC);
+#endif
+    }
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    if (capture) {
+        // dup2 clears FD_CLOEXEC on the target descriptors, so the child keeps them.
+        posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDOUT_FILENO);
+        posix_spawn_file_actions_adddup2(&actions, outPipe[1], STDERR_FILENO);
+    } else if (suppressOutput) {
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    }
+
+    pid_t pid = -1;
+    const int spawnErr = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+
+    if (outPipe[1] >= 0) {
+        close(outPipe[1]);
+    }
+    if (spawnErr != 0) {
+        if (outPipe[0] >= 0) close(outPipe[0]);
         return result;
     }
-    fcntl(errPipe[0], F_SETFD, FD_CLOEXEC);
-    fcntl(errPipe[1], F_SETFD, FD_CLOEXEC);
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(errPipe[0]);
-        close(errPipe[1]);
-        return result;
-    }
-
-    if (pid == 0) {
-        close(errPipe[0]);
-        if (suppressOutput) {
-            int devNull = open("/dev/null", O_WRONLY);
-            if (devNull >= 0) {
-                dup2(devNull, STDOUT_FILENO);
-                dup2(devNull, STDERR_FILENO);
-                if (devNull > STDERR_FILENO) {
-                    close(devNull);
-                }
-            }
+    if (outPipe[0] >= 0) {
+        LineSplitter splitter(onOutputLine);
+        char buf[4096];
+        while (true) {
+            ssize_t n = read(outPipe[0], buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            splitter.feed(buf, static_cast<size_t>(n));
         }
-
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 1);
-        for (const std::string& a : args) {
-            argv.push_back(const_cast<char*>(a.c_str()));
-        }
-        argv.push_back(nullptr);
-
-        execvp(argv[0], argv.data());
-        int err = errno;
-        ssize_t ignored = write(errPipe[1], &err, sizeof(err));
-        (void)ignored;
-        _exit(127);
+        splitter.finish();
+        close(outPipe[0]);
     }
-
-    close(errPipe[1]);
-    int childErr = 0;
-    ssize_t bytesRead = 0;
-    do {
-        bytesRead = read(errPipe[0], &childErr, sizeof(childErr));
-    } while (bytesRead < 0 && errno == EINTR);
-    close(errPipe[0]);
 
     int status = 0;
     pid_t waited = -1;
     do {
         waited = waitpid(pid, &status, 0);
     } while (waited < 0 && errno == EINTR);
-
-    if (bytesRead > 0) {
-        // execvp failed in child.
-        result.launched = false;
-        result.exitCode = -1;
-        return result;
-    }
 
     result.launched = true;
     if (waited == pid && WIFEXITED(status)) {
@@ -273,4 +333,41 @@ std::optional<std::string> findToolExecutable(const std::string& toolName) {
     }
 
     return std::nullopt;
+}
+
+bool parseProgressPercent(const std::string& line, int& outPercent) {
+    size_t end = line.size();
+    while (end > 0 && (line[end - 1] == ' ' || line[end - 1] == '\t')) --end;
+    if (end == 0 || line[end - 1] != '%') return false;
+    size_t digitsEnd = end - 1;
+    size_t digitsStart = digitsEnd;
+    while (digitsStart > 0 && line[digitsStart - 1] >= '0' && line[digitsStart - 1] <= '9') {
+        --digitsStart;
+    }
+    if (digitsStart == digitsEnd || digitsEnd - digitsStart > 3) return false;
+    // Require "Label: NN%" so arbitrary text ending in a percentage isn't mistaken for progress.
+    if (digitsStart < 2 || line[digitsStart - 1] != ' ' || line[digitsStart - 2] != ':') return false;
+    int value = std::stoi(line.substr(digitsStart, digitsEnd - digitsStart));
+    if (value > 100) return false;
+    outPercent = value;
+    return true;
+}
+
+std::string randomToken() {
+    static std::atomic<uint64_t> counter{0};
+    std::random_device rd;
+    uint64_t value = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+    value ^= counter.fetch_add(1) * 0x9E3779B97F4A7C15ULL;
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
+    return std::string(buf);
+}
+
+std::filesystem::path makeTempFilePath(const std::string& prefix, const std::string& extension) {
+    std::error_code ec;
+    std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+    if (ec || dir.empty()) {
+        dir = std::filesystem::current_path(ec);
+    }
+    return dir / (prefix + randomToken() + extension);
 }

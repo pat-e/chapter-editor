@@ -1,4 +1,5 @@
 #include "chapters.hpp"
+#include "cli.hpp"
 #include "process.hpp"
 
 #include <cmath>
@@ -57,6 +58,17 @@ void testTimeFormattingAndParsing() {
 
     CHECK(parseTime("105:00:00", secs));
     CHECK(std::abs(secs - 378000.0) < 1e-9);
+
+    // Fraction is parsed as exact nanoseconds; digits past 9 are truncated.
+    CHECK(parseTime("00:00:00.999999999", secs));
+    CHECK_EQ(formatTimeXML(secs), std::string("00:00:00.999999999"));
+    CHECK(parseTime("00:00:01.1234567891234", secs));
+    CHECK_EQ(formatTimeXML(secs), std::string("00:00:01.123456789"));
+    // Round trip through XML formatting must be stable for frame-like timestamps.
+    for (double t : {0.04, 1.001, 3599.958, 7261.123456789}) {
+        CHECK(parseTime(formatTimeXML(t), secs));
+        CHECK_EQ(formatTimeXML(secs), formatTimeXML(t));
+    }
 
     // Malformed strings must fail cleanly
     CHECK(!parseTime("", secs));
@@ -170,7 +182,7 @@ void testChapterManagerAndOsdHelpers() {
     CHECK_EQ(mgr.findActiveChapterIndex(29.9), 0);
     CHECK_EQ(mgr.findActiveChapterIndex(30.0), 1);
 
-    CHECK(mgr.moveChapter(1, 25.0));
+    CHECK(mgr.moveChapter(1, 25.0) == ChapterManager::MoveResult::Moved);
     CHECK(std::abs(mgr.chapters()[1].time - 25.0) < 1e-9);
     CHECK_EQ(mgr.chapters()[1].title, std::string("Middle"));
 
@@ -199,6 +211,183 @@ void testChapterManagerAndOsdHelpers() {
     CHECK_EQ(escapeMpvOsdText("a\\b ${foo}\nline2"), std::string("a\\\\b $${foo} line2"));
 }
 
+
+void testRevisionsAndNoOpEdits() {
+    ChapterManager mgr;
+    const uint64_t saved = mgr.revision();
+
+    CHECK(mgr.addChapter(10.0));
+    CHECK(mgr.revision() != saved);
+    const uint64_t afterAdd = mgr.revision();
+
+    // Adding at (nearly) the same time is rejected and records nothing.
+    CHECK(!mgr.addChapter(10.05));
+    CHECK_EQ(mgr.revision(), afterAdd);
+    CHECK_EQ(mgr.chapters().size(), size_t(1));
+
+    // Undo back to the saved state restores the saved revision (=> "no unsaved changes").
+    CHECK(mgr.undo());
+    CHECK_EQ(mgr.revision(), saved);
+    CHECK(!mgr.canUndo());
+    CHECK(mgr.redo());
+    CHECK_EQ(mgr.revision(), afterAdd);
+
+    // Renaming to the same (or equivalent generic) title is a no-op.
+    CHECK(mgr.renameChapter(0, "Intro"));
+    const uint64_t afterRename = mgr.revision();
+    CHECK(!mgr.renameChapter(0, "  Intro "));
+    CHECK_EQ(mgr.revision(), afterRename);
+    CHECK(mgr.renameChapter(0, "Chapter 1"));  // Generic name => auto-name (empty)
+    CHECK_EQ(mgr.chapters()[0].title, std::string(""));
+    CHECK(!mgr.renameChapter(0, ""));
+    CHECK(!mgr.renameChapter(5, "out of range"));
+
+    // Moving onto another chapter must not silently merge them.
+    CHECK(mgr.addChapter(20.0, "Second"));
+    const uint64_t beforeMove = mgr.revision();
+    CHECK(mgr.moveChapter(1, 10.05) == ChapterManager::MoveResult::Collision);
+    CHECK(mgr.moveChapter(1, 20.0) == ChapterManager::MoveResult::Unchanged);
+    CHECK(mgr.moveChapter(7, 1.0) == ChapterManager::MoveResult::InvalidIndex);
+    CHECK_EQ(mgr.revision(), beforeMove);
+    CHECK_EQ(mgr.chapters().size(), size_t(2));
+    // Moving past another chapter re-sorts the list.
+    CHECK(mgr.moveChapter(1, 5.0) == ChapterManager::MoveResult::Moved);
+    CHECK_EQ(mgr.chapters()[0].title, std::string("Second"));
+
+    // Undo history is bounded.
+    ChapterManager big;
+    for (size_t i = 0; i < ChapterManager::kMaxUndoHistory + 20; ++i) {
+        CHECK(big.addChapter(static_cast<double>(i)));
+    }
+    size_t undos = 0;
+    while (big.undo()) ++undos;
+    CHECK_EQ(undos, ChapterManager::kMaxUndoHistory);
+}
+
+void testMergeAndAtomicExport() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("chapter_editor_test_" + randomToken());
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path xml = dir / "chapters.xml";
+
+    ChapterManager mgr;
+    // Explicit languages: merging an exported file back is then an exact no-op (otherwise the
+    // XML's language would fill in the blank in-memory language, which is a real change).
+    CHECK(mgr.addChapter(1.0, "One", "eng"));
+    CHECK(mgr.addChapter(2.0, "Two", "eng"));
+    std::string err;
+    CHECK(exportXML(mgr.chapters(), xml.string(), "eng", err));
+
+    // Merging the same file again changes nothing and records no undo step.
+    const uint64_t rev = mgr.revision();
+    int count = 0;
+    CHECK(mgr.mergeFromXML(xml.string(), count, err));
+    CHECK_EQ(count, 2);
+    CHECK_EQ(mgr.revision(), rev);
+
+    // Missing file reports an error without touching state.
+    CHECK(!mgr.mergeFromXML((dir / "missing.xml").string(), count, err));
+    CHECK_EQ(mgr.revision(), rev);
+
+    // A failed export (unwritable target) must leave the existing file intact and no temp files.
+    std::vector<Chapter> other = {{5.0, "Five", ""}};
+    CHECK(!exportXML(other, (dir / "no_such_dir" / "x.xml").string(), "eng", err));
+    std::vector<Chapter> reloaded;
+    CHECK(loadXML(reloaded, xml.string(), count, err));
+    CHECK_EQ(reloaded.size(), size_t(2));
+    size_t files = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        (void)entry;
+        ++files;
+    }
+    CHECK_EQ(files, size_t(1));
+
+    // Overwriting through a symlink replaces the target file, not the link.
+#ifndef _WIN32
+    const std::filesystem::path link = dir / "link.xml";
+    std::filesystem::create_symlink(xml, link);
+    CHECK(exportXML(other, link.string(), "eng", err));
+    CHECK(std::filesystem::is_symlink(link));
+    reloaded.clear();
+    CHECK(loadXML(reloaded, xml.string(), count, err));
+    CHECK_EQ(reloaded.size(), size_t(1));
+#endif
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+void testCliParsing() {
+    auto parse = [](std::vector<std::string> args, CliOptions& opts, std::string& err) {
+        std::vector<char*> argv;
+        static std::string prog = "chapter-editor";
+        argv.push_back(prog.data());
+        for (auto& a : args) argv.push_back(a.data());
+        return parseArgs(static_cast<int>(argv.size()), argv.data(), opts, err);
+    };
+
+    CliOptions opts;
+    std::string err;
+    CHECK(parse({"dir/movie.mkv"}, opts, err));
+    CHECK_EQ(opts.outputMkv, (std::filesystem::path("dir") / "movie_chaptered.mkv").string());
+    CHECK_EQ(opts.chaptersXml, (std::filesystem::path("dir") / "movie_chapters.xml").string());
+    CHECK(!opts.explicitChaptersXml);
+
+    opts = CliOptions{};
+    CHECK(parse({"-o", "out.mkv", "-c", "c.xml", "--lang", "ger", "--overwrite", "--", "-dash.mkv"}, opts, err));
+    CHECK_EQ(opts.inputFile, std::string("-dash.mkv"));
+    CHECK_EQ(opts.outputMkv, std::string("out.mkv"));
+    CHECK_EQ(opts.defaultLang, std::string("ger"));
+    CHECK(opts.overwrite && opts.explicitChaptersXml);
+
+    opts = CliOptions{};
+    CHECK(!parse({}, opts, err));
+    CHECK(!parse({"a.mkv", "b.mkv"}, opts, err));
+    opts = CliOptions{};
+    CHECK(!parse({"--bogus", "a.mkv"}, opts, err));
+    opts = CliOptions{};
+    CHECK(!parse({"a.mkv", "-o"}, opts, err));
+
+    // Output paths that would clobber the source video are rejected.
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() /
+                                      ("chapter_editor_cli_" + randomToken());
+    std::filesystem::create_directories(dir);
+    const std::string video = (dir / "v.mkv").string();
+    { std::ofstream(video) << "x"; }
+
+    opts = CliOptions{};
+    CHECK(parse({video}, opts, err));
+    CHECK(validateOutputPaths(opts, err));
+
+    opts = CliOptions{};
+    CHECK(parse({"-c", video, video}, opts, err));
+    CHECK(!validateOutputPaths(opts, err));
+
+    opts = CliOptions{};
+    CHECK(parse({"-o", (dir / "." / "v.mkv").string(), video}, opts, err));
+    CHECK(!validateOutputPaths(opts, err));
+
+    opts = CliOptions{};
+    CHECK(parse({"-o", (dir / "same").string(), "-c", (dir / "same").string(), video}, opts, err));
+    CHECK(!validateOutputPaths(opts, err));
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+void testProgressParsing() {
+    int pct = -1;
+    CHECK(parseProgressPercent("Progress: 42%", pct));
+    CHECK_EQ(pct, 42);
+    CHECK(parseProgressPercent("Fortschritt: 100% ", pct));
+    CHECK_EQ(pct, 100);
+    CHECK(!parseProgressPercent("Progress: 142%", pct));
+    CHECK(!parseProgressPercent("Volume 50%", pct));
+    CHECK(!parseProgressPercent("Error: something", pct));
+    CHECK(!parseProgressPercent("", pct));
+    CHECK(!parseProgressPercent("%", pct));
+}
+
 void testProcessExecution() {
     ProcessResult missing = runProcess({"definitely_nonexistent_binary_999999"}, true);
     CHECK(!missing.launched);
@@ -221,6 +410,26 @@ void testProcessExecution() {
 
     std::error_code ec;
     std::filesystem::remove(probeFile, ec);
+
+    // Output capture splits on both '\n' and '\r' (MKVToolNix progress redraws).
+    std::vector<std::string> lines;
+    ProcessResult capRes = runProcess(
+        {"/bin/sh", "-c", "printf 'Progress: 10%%\\rProgress: 100%%\\rDone\\nError: bad thing\\n' ; echo err >&2; exit 2"},
+        false,
+        [&](const std::string& line, bool) { lines.push_back(line); });
+    CHECK(capRes.launched);
+    CHECK_EQ(capRes.exitCode, 2);
+    CHECK_EQ(lines.size(), size_t(5));
+    if (lines.size() == 5) {
+        CHECK_EQ(lines[0], std::string("Progress: 10%"));
+        CHECK_EQ(lines[2], std::string("Done"));
+        CHECK_EQ(lines[3], std::string("Error: bad thing"));
+        CHECK_EQ(lines[4], std::string("err"));
+    }
+
+    ProcessResult missingCap = runProcess({"definitely_nonexistent_binary_999999"}, false,
+                                          [](const std::string&, bool) {});
+    CHECK(!missingCap.launched);
 #endif
 }
 
@@ -231,6 +440,10 @@ int main() {
     testXmlEscapingAndTitles();
     testSanitizeAndXmlRoundTrip();
     testChapterManagerAndOsdHelpers();
+    testRevisionsAndNoOpEdits();
+    testMergeAndAtomicExport();
+    testCliParsing();
+    testProgressParsing();
     testProcessExecution();
 
     if (g_failures == 0) {

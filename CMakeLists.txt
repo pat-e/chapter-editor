@@ -14,25 +14,32 @@ find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
 
-add_library(chapter_core STATIC
-    src/chapters.cpp
-    src/process.cpp
-)
-target_include_directories(chapter_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_options(chapter_core PRIVATE
+option(ENABLE_SANITIZERS "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+# Shared warning (and optional sanitizer) flags for every target.
+add_library(project_options INTERFACE)
+target_compile_options(project_options INTERFACE
     $<$<CXX_COMPILER_ID:MSVC>:/W4>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall;-Wextra;-Wpedantic>
 )
+if(ENABLE_SANITIZERS AND NOT MSVC)
+    target_compile_options(project_options INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(project_options INTERFACE -fsanitize=address,undefined)
+endif()
+
+add_library(chapter_core STATIC
+    src/chapters.cpp
+    src/cli.cpp
+    src/process.cpp
+)
+target_include_directories(chapter_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(chapter_core PUBLIC project_options)
 
 add_executable(chapter-editor src/main.cpp)
 target_link_libraries(chapter-editor PRIVATE
     chapter_core
     PkgConfig::MPV
     Threads::Threads
-)
-target_compile_options(chapter-editor PRIVATE
-    $<$<CXX_COMPILER_ID:MSVC>:/W4>
-    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall;-Wextra;-Wpedantic>
 )
 
 install(TARGETS chapter-editor RUNTIME DESTINATION bin)
@@ -41,9 +48,5 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(test_chapters tests/test_chapters.cpp)
     target_link_libraries(test_chapters PRIVATE chapter_core)
-    target_compile_options(test_chapters PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/W4>
-        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall;-Wextra;-Wpedantic>
-    )
     add_test(NAME chapter_unit_tests COMMAND test_chapters)
 endif()

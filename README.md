@@ -8,9 +8,9 @@ Under the hood, it uses the highly robust `libmpv` engine for fast visual render
 
 * **Smart Auto-Loading:** Automatically reads and preserves existing chapters (including custom names) already present in the source video.
 * **Precision Navigation:** Step frame-by-frame or jump cleanly to the next/previous Keyframe (I-frame), even across long GOP intervals.
-* **In-Window Chapter Editing:** Create, remove, move, undo/redo, and rename chapter titles right inside the video window.
+* **In-Window Chapter Editing:** Create, remove, move, undo/redo, and rename chapter titles right inside the video window (titles can use any language/script your keyboard produces).
 * **Live OSD & Chapter List:** Top-left OSD displays current frame, timestamp, active chapter, unsaved indicator, action feedback, and a toggleable chapter list.
-* **Lossless Remuxing & In-Place Patching:** Remux safely to a brand-new `.mkv` via `mkvmerge` (running asynchronously in the background), or update chapters in-place in under a second via `mkvpropedit`.
+* **Lossless Remuxing & In-Place Patching:** Remux safely to a brand-new `.mkv` via `mkvmerge` (running asynchronously in the background with live progress on the OSD), or update chapters in-place in under a second via `mkvpropedit`. If a tool fails, its error message is shown in the video window.
 * **Standardized XML Exports:** Generates properly escaped UTF-8 Matroska `chapters.xml` files compatible with MKVToolNix GUI.
 
 ## Compilation (1-Click Install)
@@ -53,7 +53,7 @@ Launch the compiled `chapter-editor` executable with the target video file:
 ./chapter-editor [options] /path/to/your/video.mkv
 ```
 
-By default, outputs are placed next to the input video as `<video>_chapters.xml` and `<video>_chaptered.mkv`. Existing files prompt for confirmation before overwriting unless `--overwrite` is passed.
+By default, outputs are placed next to the input video as `<video>_chapters.xml` and `<video>_chaptered.mkv`. Existing files prompt for confirmation before overwriting unless `--overwrite` is passed. Output paths that point at the input video itself are rejected. XML files are written atomically (temporary file + rename), so an interrupted save never leaves a truncated file behind.
 
 ### Command-Line Options
 
@@ -71,6 +71,7 @@ All controls work directly in the mpv video window (case-insensitive for letter 
 
 * `H` or `?`: Toggle the on-screen help overlay.
 * `T` or `Tab`: Toggle the on-screen chapter list overlay.
+* `Esc`: Close the help/chapter list overlay or cancel a pending confirmation prompt.
 * `Spacebar`: Play / Pause playback.
 * `F`: Toggle fullscreen.
 * `M`: Mute / Unmute audio.
@@ -91,9 +92,9 @@ All controls work directly in the mpv video window (case-insensitive for letter 
 * `Y` / `Ctrl+Y` / `Ctrl+Shift+Z`: Redo an undone chapter edit.
 * `S`: Export and save markers to the chapters XML file.
 * `L`: Load and merge markers from the chapters XML file (falls back to `./chapters.xml` if needed).
-* `X`: Save chapters XML and remux a new `.mkv` in the background using `mkvmerge` (also supports exporting a chapter-free MKV when 0 chapters remain).
+* `X`: Save chapters XML and remux a new `.mkv` in the background using `mkvmerge` (also supports exporting a chapter-free MKV when 0 chapters remain). Prompts first if either the output MKV or the XML already exists.
 * `P`: Patch chapters **in-place** in the source Matroska file using `mkvpropedit` (prompts for confirmation).
-* `Q`: Quit the application (prompts if there are unsaved chapter edits).
+* `Q` (or closing the window): Quit the application (prompts if there are unsaved chapter edits).
 
 ## Acknowledgements
 

@@ -1,4 +1,5 @@
 #include "chapters.hpp"
+#include "cli.hpp"
 #include "process.hpp"
 
 #include <mpv/client.h>
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <csignal>
@@ -13,6 +15,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -21,17 +24,10 @@
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-#include <io.h>
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
-
 namespace {
 
-constexpr const char* kAppVersion = "2.0";
 constexpr double kRemoveToleranceSec = 0.5;
+constexpr size_t kMaxTitleBytes = 200;
 
 std::atomic<bool> g_interrupted{false};
 
@@ -39,192 +35,14 @@ extern "C" void handleSignal(int /*sig*/) {
     g_interrupted.store(true);
 }
 
-bool isStdinInteractive() {
-#ifdef _WIN32
-    return _isatty(_fileno(stdin)) != 0;
-#else
-    return isatty(STDIN_FILENO) != 0;
-#endif
-}
-
-int currentPid() {
-#ifdef _WIN32
-    return _getpid();
-#else
-    return static_cast<int>(getpid());
-#endif
-}
-
-struct CliOptions {
-    std::string inputFile;
-    std::string outputMkv;
-    std::string chaptersXml;
-    std::string loadXml;
-    std::string defaultLang = "eng";
-    bool explicitChaptersXml = false;
-    bool overwrite = false;
-    bool showHelp = false;
-    bool showVersion = false;
-};
-
-void printUsage(const char* argv0) {
-    std::cout << "MKV Chapter Editor v" << kAppVersion << "\n\n"
-              << "Usage:\n"
-              << "  " << argv0 << " [options] <video_file>\n\n"
-              << "Options:\n"
-              << "  -o, --output <file>     Output MKV path (default: <video>_chaptered.mkv)\n"
-              << "  -c, --chapters <file>   Chapters XML path (default: <video>_chapters.xml)\n"
-              << "      --load-xml <file>   Auto-load & merge chapters from XML on startup\n"
-              << "      --lang <code>       Default ISO 639-2 language code (default: eng)\n"
-              << "      --overwrite         Overwrite existing XML / output MKV without asking\n"
-              << "  -h, --help              Show this help message and exit\n"
-              << "  -v, --version           Show version and exit\n\n"
-              << "Controls (in mpv window):\n"
-              << "  SPACE                   Play / Pause\n"
-              << "  LEFT / RIGHT            Step 1 frame (+Alt: 100, +Shift: 1000)\n"
-              << "  UP / DOWN               Jump to next / previous keyframe (+Alt/Shift: ~100/1000)\n"
-              << "  PGUP / PGDOWN           Jump to next / previous chapter\n"
-              << "  C / INS                 Create chapter at current frame\n"
-              << "  D / DEL                 Remove nearest chapter (within 0.5s)\n"
-              << "  U                       Move nearest/active chapter to current frame\n"
-              << "  R                       Rename nearest/active chapter title\n"
-              << "  Z / Ctrl+Z              Undo last chapter edit\n"
-              << "  Y / Ctrl+Y / Ctrl+Sh+Z  Redo chapter edit\n"
-              << "  T / TAB                 Toggle chapter list overlay\n"
-              << "  H / ?                   Toggle on-screen help\n"
-              << "  F                       Toggle fullscreen\n"
-              << "  M / 9 / 0               Mute / Volume down / Volume up\n"
-              << "  [ / ] / Backspace       Playback speed down / up / reset (1.0x)\n"
-              << "  S                       Save chapters XML\n"
-              << "  L                       Load & merge chapters XML\n"
-              << "  X                       Save XML & remux to output MKV (mkvmerge)\n"
-              << "  P                       Patch chapters in-place in source MKV (mkvpropedit)\n"
-              << "  Q                       Quit (prompts if unsaved edits exist)\n";
-}
-
-bool parseArgs(int argc, char* argv[], CliOptions& opts, std::string& errorMsg) {
-    bool stopFlags = false;
-    for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (!stopFlags && arg == "--") {
-            stopFlags = true;
-            continue;
-        }
-        if (!stopFlags && (arg == "-h" || arg == "--help")) {
-            opts.showHelp = true;
-            return true;
-        }
-        if (!stopFlags && (arg == "-v" || arg == "--version")) {
-            opts.showVersion = true;
-            return true;
-        }
-        if (!stopFlags && (arg == "-o" || arg == "--output")) {
-            if (i + 1 >= argc) {
-                errorMsg = "Missing argument after " + arg;
-                return false;
-            }
-            opts.outputMkv = argv[++i];
-            continue;
-        }
-        if (!stopFlags && (arg == "-c" || arg == "--chapters")) {
-            if (i + 1 >= argc) {
-                errorMsg = "Missing argument after " + arg;
-                return false;
-            }
-            opts.chaptersXml = argv[++i];
-            opts.explicitChaptersXml = true;
-            continue;
-        }
-        if (!stopFlags && arg == "--load-xml") {
-            if (i + 1 >= argc) {
-                errorMsg = "Missing argument after --load-xml";
-                return false;
-            }
-            opts.loadXml = argv[++i];
-            continue;
-        }
-        if (!stopFlags && arg == "--lang") {
-            if (i + 1 >= argc) {
-                errorMsg = "Missing argument after --lang";
-                return false;
-            }
-            opts.defaultLang = argv[++i];
-            if (opts.defaultLang.empty()) {
-                errorMsg = "Language code cannot be empty.";
-                return false;
-            }
-            continue;
-        }
-        if (!stopFlags && arg == "--overwrite") {
-            opts.overwrite = true;
-            continue;
-        }
-        if (!stopFlags && !arg.empty() && arg[0] == '-') {
-            errorMsg = "Unknown option: " + arg;
-            return false;
-        }
-        if (!opts.inputFile.empty()) {
-            errorMsg = "Unexpected extra positional argument: " + arg;
-            return false;
-        }
-        opts.inputFile = arg;
-    }
-
-    if (opts.inputFile.empty()) {
-        errorMsg = "Please specify a video file.";
-        return false;
-    }
-
-    std::filesystem::path inPath(opts.inputFile);
-    std::filesystem::path parent = inPath.parent_path();
-    std::string stem = inPath.stem().string();
-    if (stem.empty()) stem = "video";
-
-    if (opts.outputMkv.empty()) {
-        std::filesystem::path defOut = stem + "_chaptered.mkv";
-        opts.outputMkv = (parent.empty() ? defOut : (parent / defOut)).string();
-    }
-    if (opts.chaptersXml.empty()) {
-        std::filesystem::path defXml = stem + "_chapters.xml";
-        opts.chaptersXml = (parent.empty() ? defXml : (parent / defXml)).string();
-    }
-    return true;
-}
-
-class TempFileGuard {
-public:
-    TempFileGuard() = default;
-    explicit TempFileGuard(std::filesystem::path p) : path_(std::move(p)) {}
-    ~TempFileGuard() { cleanup(); }
-
-    TempFileGuard(const TempFileGuard&) = delete;
-    TempFileGuard& operator=(const TempFileGuard&) = delete;
-
-    void reset(std::filesystem::path p) {
-        cleanup();
-        path_ = std::move(p);
-    }
-
-    const std::filesystem::path& path() const { return path_; }
-
-private:
-    void cleanup() {
-        if (!path_.empty()) {
-            std::error_code ec;
-            std::filesystem::remove(path_, ec);
-            path_.clear();
-        }
-    }
-
-    std::filesystem::path path_;
-};
-
 struct KeyBinding {
     const char* key;
     const char* cmd;
 };
 
-constexpr std::array<KeyBinding, 53> kNormalBindings = {{
+// Note: mpv normalizes Shift+<letter> to the uppercase letter, so "Ctrl+Shift+z" arrives as
+// "Ctrl+Z". It must therefore map to redo (binding both would make the shortcut ambiguous).
+constexpr KeyBinding kNormalBindings[] = {
     {"RIGHT", "frame-step"},
     {"LEFT", "frame-back-step"},
     {"UP", "script-message jump-keyframe 1"},
@@ -260,12 +78,11 @@ constexpr std::array<KeyBinding, 53> kNormalBindings = {{
     {"z", "script-message undo"},
     {"Z", "script-message undo"},
     {"Ctrl+z", "script-message undo"},
-    {"Ctrl+Z", "script-message undo"},
     {"y", "script-message redo"},
     {"Y", "script-message redo"},
     {"Ctrl+y", "script-message redo"},
     {"Ctrl+Y", "script-message redo"},
-    {"Ctrl+Shift+z", "script-message redo"},
+    {"Ctrl+Z", "script-message redo"},  // = Ctrl+Shift+z
     {"PGUP", "script-message next-chapter"},
     {"PGDWN", "script-message prev-chapter"},
     {"s", "script-message save-chapters"},
@@ -278,165 +95,87 @@ constexpr std::array<KeyBinding, 53> kNormalBindings = {{
     {"P", "script-message patch-inplace"},
     {"t", "script-message toggle-list"},
     {"T", "script-message toggle-list"},
-}};
-
-constexpr std::array<KeyBinding, 7> kExtraNormalBindings = {{
     {"TAB", "script-message toggle-list"},
     {"h", "script-message toggle-help"},
     {"H", "script-message toggle-help"},
     {"?", "script-message toggle-help"},
     {"q", "script-message quit-app"},
     {"Q", "script-message quit-app"},
-    {"ESC", "ignore"},
-}};
-
-struct RenameKeyEntry {
-    const char* mpvKey;
-    uint32_t codepoint;
+    {"ESC", "script-message dismiss"},
+    // Route the window close button through the unsaved-changes prompt.
+    {"CLOSE_WIN", "script-message quit-app"},
 };
 
-std::vector<RenameKeyEntry> buildRenameKeyEntries() {
-    std::vector<RenameKeyEntry> entries;
-    entries.reserve(128);
+constexpr const char* kNormalSection = "chapter-editor-normal";
+constexpr const char* kRenameSection = "chapter-editor-rename";
+constexpr const char* kRenameTextBinding = "chapter-editor-rename-text";
 
-    // Lowercase & uppercase ASCII letters.
-    static constexpr const char* kLower[26] = {
-        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
-        "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"
-    };
-    static constexpr const char* kUpper[26] = {
-        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
-        "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"
-    };
-    for (uint32_t i = 0; i < 26; ++i) {
-        entries.push_back({kLower[i], 'a' + i});
-        entries.push_back({kUpper[i], 'A' + i});
-    }
-
-    // Digits and keypad digits.
-    static constexpr const char* kDigits[10] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"};
-    static constexpr const char* kKpDigits[10] = {
-        "KP0", "KP1", "KP2", "KP3", "KP4", "KP5", "KP6", "KP7", "KP8", "KP9"
-    };
-    for (uint32_t i = 0; i < 10; ++i) {
-        entries.push_back({kDigits[i], '0' + i});
-        entries.push_back({kKpDigits[i], '0' + i});
-    }
-
-    static constexpr RenameKeyEntry kSymbols[] = {
-        {"SPACE", ' '},
-        {"SHARP", '#'},
-        {"!", '!'},
-        {"\"", '"'},
-        {"$", '$'},
-        {"%", '%'},
-        {"&", '&'},
-        {"'", '\''},
-        {"(", '('},
-        {")", ')'},
-        {"*", '*'},
-        {"+", '+'},
-        {",", ','},
-        {"-", '-'},
-        {".", '.'},
-        {"/", '/'},
-        {":", ':'},
-        {";", ';'},
-        {"<", '<'},
-        {"=", '='},
-        {">", '>'},
-        {"?", '?'},
-        {"@", '@'},
-        {"[", '['},
-        {"\\", '\\'},
-        {"]", ']'},
-        {"^", '^'},
-        {"_", '_'},
-        {"`", '`'},
-        {"{", '{'},
-        {"|", '|'},
-        {"}", '}'},
-        {"~", '~'},
-        {"KP_ADD", '+'},
-        {"KP_SUBTRACT", '-'},
-        {"KP_MULTIPLY", '*'},
-        {"KP_DIVIDE", '/'},
-        {"KP_DEC", '.'},
-        // Common accented Latin characters.
-        {"\xC3\xA4", 0x00E4}, // ä
-        {"\xC3\xB6", 0x00F6}, // ö
-        {"\xC3\xBC", 0x00FC}, // ü
-        {"\xC3\x84", 0x00C4}, // Ä
-        {"\xC3\x96", 0x00D6}, // Ö
-        {"\xC3\x9C", 0x00DC}, // Ü
-        {"\xC3\x9F", 0x00DF}, // ß
-        {"\xC3\xA9", 0x00E9}, // é
-        {"\xC3\xA8", 0x00E8}, // è
-        {"\xC3\xAA", 0x00EA}, // ê
-        {"\xC3\xA1", 0x00E1}, // á
-        {"\xC3\xA0", 0x00E0}, // à
-        {"\xC3\xB1", 0x00F1}, // ñ
-        {"\xC3\xA7", 0x00E7}, // ç
-    };
-    for (const auto& entry : kSymbols) {
-        entries.push_back(entry);
-    }
-    return entries;
-}
-
-void setKeybind(mpv_handle* ctx, const char* key, const char* cmd) {
-    const char* args[] = {"keybind", key, cmd, nullptr};
-    mpv_command(ctx, args);
-}
-
-void applyNormalKeybinds(mpv_handle* ctx, const std::vector<RenameKeyEntry>& renameKeys) {
-    // Clear rename-only bindings so typing keys don't linger in normal mode.
-    for (const auto& rk : renameKeys) {
-        setKeybind(ctx, rk.mpvKey, "ignore");
-    }
-    setKeybind(ctx, "Ctrl+u", "ignore");
-    setKeybind(ctx, "ENTER", "ignore");
-    setKeybind(ctx, "KP_ENTER", "ignore");
-
+std::string buildNormalSectionContents() {
+    std::string contents;
     for (const auto& kb : kNormalBindings) {
-        setKeybind(ctx, kb.key, kb.cmd);
+        contents += std::string(kb.key) + " " + kb.cmd + "\n";
     }
-    for (const auto& kb : kExtraNormalBindings) {
-        setKeybind(ctx, kb.key, kb.cmd);
+    return contents;
+}
+
+// Rename mode is an exclusive input section stacked on top of the normal one. ANY_UNICODE
+// captures every printable key (any script/language, incl. dead keys and AltGr combos) and mpv
+// delivers the produced text with the script-binding message, so no per-character table is needed.
+std::string buildRenameSectionContents() {
+    std::string contents = std::string("ANY_UNICODE script-binding ") + kRenameTextBinding + "\n";
+    // Keypad keys are not unicode key codes, so map them explicitly.
+    for (char d = '0'; d <= '9'; ++d) {
+        contents += std::string("KP") + d + " script-message rename-insert " + d + "\n";
+    }
+    contents +=
+        "KP_ADD script-message rename-insert +\n"
+        "KP_SUBTRACT script-message rename-insert -\n"
+        "KP_MULTIPLY script-message rename-insert *\n"
+        "KP_DIVIDE script-message rename-insert /\n"
+        "KP_DEC script-message rename-insert .\n"
+        "BS script-message rename-backspace\n"
+        "Ctrl+u script-message rename-clear\n"
+        "ENTER script-message rename-commit\n"
+        "KP_ENTER script-message rename-commit\n"
+        "ESC script-message rename-cancel\n"
+        "CLOSE_WIN script-message quit-app\n";
+    return contents;
+}
+
+bool runMpvCommand(mpv_handle* ctx, std::initializer_list<const char*> args) {
+    std::vector<const char*> argv(args);
+    argv.push_back(nullptr);
+    return mpv_command(ctx, argv.data()) >= 0;
+}
+
+bool installInputSections(mpv_handle* ctx) {
+    const std::string normal = buildNormalSectionContents();
+    const std::string rename = buildRenameSectionContents();
+    return runMpvCommand(ctx, {"define-section", kNormalSection, normal.c_str(), "force"}) &&
+           runMpvCommand(ctx, {"define-section", kRenameSection, rename.c_str(), "force"}) &&
+           runMpvCommand(ctx, {"enable-section", kNormalSection}) &&
+           runMpvCommand(ctx, {"disable-section", kRenameSection});
+}
+
+void setRenameInputActive(mpv_handle* ctx, bool active) {
+    if (active) {
+        runMpvCommand(ctx, {"enable-section", kRenameSection, "exclusive"});
+    } else {
+        runMpvCommand(ctx, {"disable-section", kRenameSection});
     }
 }
 
-void applyRenameKeybinds(mpv_handle* ctx, const std::vector<RenameKeyEntry>& renameKeys) {
-    // Silence navigation/action keys during text input.
-    for (const auto& kb : kNormalBindings) {
-        setKeybind(ctx, kb.key, "ignore");
+// Appends typed text to the rename buffer, dropping control characters and respecting the size cap.
+bool appendRenameText(std::string& buffer, const std::string& text) {
+    std::string clean;
+    for (char c : text) {
+        if (static_cast<unsigned char>(c) >= 0x20 && c != 0x7F) clean.push_back(c);
     }
-    for (const auto& kb : kExtraNormalBindings) {
-        setKeybind(ctx, kb.key, "ignore");
+    if (clean.empty() || buffer.size() + clean.size() > kMaxTitleBytes) {
+        return false;
     }
-
-    for (const auto& rk : renameKeys) {
-        std::string cmd = "script-message rename-code " + std::to_string(rk.codepoint);
-        setKeybind(ctx, rk.mpvKey, cmd.c_str());
-    }
-    setKeybind(ctx, "BS", "script-message rename-backspace");
-    setKeybind(ctx, "Ctrl+u", "script-message rename-clear");
-    setKeybind(ctx, "ENTER", "script-message rename-commit");
-    setKeybind(ctx, "KP_ENTER", "script-message rename-commit");
-    setKeybind(ctx, "ESC", "script-message rename-cancel");
-}
-
-bool writeFallbackInputConf(const std::filesystem::path& path) {
-    std::ofstream conf(path, std::ios::binary | std::ios::trunc);
-    if (!conf) return false;
-    for (const auto& kb : kNormalBindings) {
-        conf << kb.key << " " << kb.cmd << "\n";
-    }
-    for (const auto& kb : kExtraNormalBindings) {
-        conf << kb.key << " " << kb.cmd << "\n";
-    }
-    conf.flush();
-    return conf.good();
+    buffer += clean;
+    return true;
 }
 
 void syncChaptersToMpv(mpv_handle* ctx, const ChapterManager& manager) {
@@ -534,7 +273,21 @@ struct JobCompletion {
     std::string outputTarget;
     bool zeroChapters = false;
     std::filesystem::path tempXmlToClean;
+    uint64_t chapterRevision = 0;  // Chapter state the job wrote.
+    std::string diagnostic;        // Last "Error:"/"Warning:" line printed by the tool.
+    std::string lastOutputLine;    // Fallback when the tool's messages are localized.
 };
+
+bool startsWithNoCase(const std::string& s, const char* prefix) {
+    size_t i = 0;
+    for (; prefix[i] != '\0'; ++i) {
+        if (i >= s.size() ||
+            std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
 
 class AsyncJob {
 public:
@@ -550,11 +303,15 @@ public:
         return activeKind_;
     }
 
+    // Last progress percentage reported by the tool, or -1 if none yet.
+    int progressPercent() const { return progress_.load(); }
+
     bool start(mpv_handle* ctx,
                JobKind kind,
                std::vector<std::string> cmdArgs,
                std::string outputTarget,
                bool zeroChapters,
+               uint64_t chapterRevision,
                std::filesystem::path tempXmlToClean = {}) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (running_) return false;
@@ -564,11 +321,38 @@ public:
         running_ = true;
         finishedReady_ = false;
         activeKind_ = kind;
+        progress_.store(-1);
 
         worker_ = std::thread([this, ctx, kind, args = std::move(cmdArgs),
-                               target = std::move(outputTarget), zeroChapters,
+                               target = std::move(outputTarget), zeroChapters, chapterRevision,
                                tmpXml = std::move(tempXmlToClean)]() {
-            ProcessResult res = runProcess(args, false);
+            std::string diagnostic;
+            std::string lastLine;
+            bool progressLineOpen = false;
+            // Mirror the tool's output to the terminal while remembering progress and errors.
+            auto onLine = [&](const std::string& line, bool /*endedWithCR*/) {
+                int pct = 0;
+                if (parseProgressPercent(line, pct)) {
+                    if (pct != progress_.load()) {
+                        progress_.store(pct);
+                        std::cout << "\r" << line << std::flush;
+                        progressLineOpen = true;
+                    }
+                    return;
+                }
+                if (progressLineOpen) {
+                    std::cout << "\n";
+                    progressLineOpen = false;
+                }
+                std::cout << line << "\n";
+                lastLine = line;
+                if (startsWithNoCase(line, "error") || startsWithNoCase(line, "warning")) {
+                    diagnostic = line;
+                }
+            };
+            ProcessResult res = runProcess(args, false, onLine);
+            if (progressLineOpen) std::cout << "\n";
+            std::cout.flush();
             {
                 std::lock_guard<std::mutex> doneLock(mutex_);
                 completion_.kind = kind;
@@ -576,6 +360,9 @@ public:
                 completion_.outputTarget = target;
                 completion_.zeroChapters = zeroChapters;
                 completion_.tempXmlToClean = tmpXml;
+                completion_.chapterRevision = chapterRevision;
+                completion_.diagnostic = diagnostic;
+                completion_.lastOutputLine = lastLine;
                 running_ = false;
                 finishedReady_ = true;
             }
@@ -615,6 +402,7 @@ private:
     bool finishedReady_ = false;
     JobKind activeKind_ = JobKind::Remux;
     JobCompletion completion_;
+    std::atomic<int> progress_{-1};
 };
 
 std::string assColorWrap(const char* bgrHex, const std::string& safeEscapedText) {
@@ -657,7 +445,7 @@ std::string buildOsdMessage(const ChapterManager& manager,
                             const AsyncJob& job,
                             const Notification& notify,
                             ConfirmAction confirmAction,
-                            const CliOptions& opts,
+                            const std::string& confirmTarget,
                             const RenameState& renameState,
                             bool showHelp,
                             bool showList) {
@@ -681,7 +469,9 @@ std::string buildOsdMessage(const ChapterManager& manager,
         osd << "  |  " << assColorWrap("FFDD66", spdBuf);
     }
     if (job.isRunning()) {
-        std::string badge = (job.activeKind() == JobKind::Patch) ? "[Patching...]" : "[Remuxing...]";
+        std::string badge = (job.activeKind() == JobKind::Patch) ? "[Patching" : "[Remuxing";
+        const int pct = job.progressPercent();
+        badge += (pct >= 0) ? (" " + std::to_string(pct) + "%]") : "...]";
         osd << "  |  " << assColorWrap("44CCFF", badge);
     }
 
@@ -701,15 +491,14 @@ std::string buildOsdMessage(const ChapterManager& manager,
         std::string warning;
         switch (confirmAction) {
             case ConfirmAction::Quit:
-                warning = "WARNING: Unsaved edits! Press Q again to quit, or S/X/P to save.";
+                warning = "WARNING: Unsaved edits! Press Q (or close the window) again to quit, "
+                          "S/X/P to save, ESC to stay.";
                 break;
             case ConfirmAction::OverwriteXml:
-                warning = "WARNING: '" + std::filesystem::path(opts.chaptersXml).filename().string() +
-                          "' already exists! Press S again to overwrite.";
+                warning = "WARNING: " + confirmTarget + " already exists! Press S again to overwrite.";
                 break;
             case ConfirmAction::OverwriteMkv:
-                warning = "WARNING: '" + std::filesystem::path(opts.outputMkv).filename().string() +
-                          "' already exists! Press X again to overwrite.";
+                warning = "WARNING: " + confirmTarget + " already exists! Press X again to overwrite.";
                 break;
             case ConfirmAction::PatchInPlace:
                 warning = "WARNING: Modify source file IN-PLACE via mkvpropedit? Press P again to confirm.";
@@ -733,7 +522,8 @@ std::string buildOsdMessage(const ChapterManager& manager,
             << "[Z]/[Y]     Undo / Redo    | [M]/[9/0] Mute / Volume\\n"
             << "[[ / ] / BS] Speed -/+/1x  | [L]       Load XML\\n"
             << "[S]         Save XML       | [X]       Save & Remux MKV\\n"
-            << "[P]         Patch In-Place | [Q]       Quit";
+            << "[P]         Patch In-Place | [Q]       Quit\n"
+            << "[ESC]       Close overlay / cancel prompt";
         return osd.str();
     }
 
@@ -799,6 +589,10 @@ int main(int argc, char* argv[]) {
         std::cout << "MKV Chapter Editor " << kAppVersion << "\n";
         return 0;
     }
+    if (!validateOutputPaths(opts, argError)) {
+        std::cerr << "Error: " << argError << "\n";
+        return 1;
+    }
 
     std::error_code fsEc;
     std::filesystem::path inPath(opts.inputFile);
@@ -835,26 +629,10 @@ int main(int argc, char* argv[]) {
         std::cerr << "Info: 'mkvpropedit' not found; in-place chapter patching (P) is unavailable.\n";
     }
 
-    const unsigned long apiVer = mpv_client_api_version();
-    const bool useKeybindApi = (apiVer >= MPV_MAKE_VERSION(2, 0));
-    const std::vector<RenameKeyEntry> renameKeys = buildRenameKeyEntries();
-    TempFileGuard fallbackConfGuard;
-
     mpv_handle* ctx = mpv_create();
     if (!ctx) {
         std::cerr << "Fatal: Failed to create mpv context.\n";
         return 1;
-    }
-
-    if (!useKeybindApi) {
-        std::filesystem::path tmpConf = std::filesystem::temp_directory_path(fsEc) /
-            ("chapter_editor_bindings_" + std::to_string(currentPid()) + ".conf");
-        if (writeFallbackInputConf(tmpConf)) {
-            fallbackConfGuard.reset(tmpConf);
-            mpv_set_option_string(ctx, "input-conf", tmpConf.string().c_str());
-        } else {
-            std::cerr << "Warning: Could not write temporary keybindings file.\n";
-        }
     }
 
     mpv_set_option_string(ctx, "input-default-bindings", "no");
@@ -876,8 +654,10 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (useKeybindApi) {
-        applyNormalKeybinds(ctx, renameKeys);
+    if (!installInputSections(ctx)) {
+        std::cerr << "Fatal: Could not install mpv key bindings.\n";
+        mpv_terminate_destroy(ctx);
+        return 1;
     }
 
     mpv_observe_property(ctx, 1, "pause", MPV_FORMAT_FLAG);
@@ -906,8 +686,10 @@ int main(int argc, char* argv[]) {
     bool fileLoaded = false;
     bool showHelp = false;
     bool showList = false;
-    bool unsavedChanges = false;
+    // Chapter revision last written to the XML / an MKV; differs from manager.revision() when unsaved.
+    uint64_t savedRevision = manager.revision();
     ConfirmAction confirmAction = ConfirmAction::None;
+    std::string confirmTarget;  // Quoted file name(s) shown in the overwrite prompt.
     bool xmlOwnedBySession = false;
     bool mkvOwnedBySession = false;
 
@@ -915,6 +697,8 @@ int main(int argc, char* argv[]) {
     bool isMuted = false;
     double playbackSpeed = 1.0;
     int activeMpvChapter = -1;
+    std::optional<double> lastVolume;  // Unset until mpv reports the initial volume.
+    int shownJobProgress = -1;
     bool osdDirty = true;
 
     auto lastProgressPing = std::chrono::steady_clock::now() - std::chrono::seconds(1);
@@ -925,6 +709,12 @@ int main(int argc, char* argv[]) {
         notify.text = text;
         notify.expiresAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
         osdDirty = true;
+    };
+
+    auto hasUnsavedChanges = [&]() { return manager.revision() != savedRevision; };
+
+    auto quoteFileName = [](const std::string& path) {
+        return "'" + std::filesystem::path(path).filename().string() + "'";
     };
 
     auto resolveChapterTargetIndex = [&](double timeSec) -> int {
@@ -945,7 +735,7 @@ int main(int argc, char* argv[]) {
             return false;
         }
         xmlOwnedBySession = true;
-        unsavedChanges = false;
+        savedRevision = manager.revision();
         std::cout << "Saved " << manager.chapters().size() << " chapter(s) to " << opts.chaptersXml << "\n";
         if (notifyOnSuccess) {
             setNotify(NotifyLevel::Success,
@@ -968,11 +758,18 @@ int main(int argc, char* argv[]) {
             return;
         }
 
-        if (done.proc.exitCode == 0) {
-            unsavedChanges = false;
+        const bool succeeded = (done.proc.exitCode == 0 || done.proc.exitCode == 1);
+        if (succeeded) {
+            // Only mark clean if nothing was edited while the job ran.
+            if (done.chapterRevision == manager.revision()) {
+                savedRevision = done.chapterRevision;
+            }
             if (done.kind == JobKind::Remux) {
                 mkvOwnedBySession = true;
             }
+        }
+
+        if (done.proc.exitCode == 0) {
             std::cout << "SUCCESS: " << opName << " completed (" << done.outputTarget << ")\n";
             std::string msg = std::string(opName) + " complete";
             if (done.zeroChapters) msg += " (0 chapters)";
@@ -980,17 +777,16 @@ int main(int argc, char* argv[]) {
             setNotify(NotifyLevel::Success, msg);
         } else if (done.proc.exitCode == 1) {
             // mkvmerge and mkvpropedit use exit code 1 for success with warnings.
-            unsavedChanges = false;
-            if (done.kind == JobKind::Remux) {
-                mkvOwnedBySession = true;
-            }
             std::cout << "WARNING: " << opName << " finished with warnings (exit code 1).\n";
             setNotify(NotifyLevel::Warning,
-                      std::string(opName) + " finished with warnings (check terminal).");
+                      std::string(opName) + " finished with warnings: " +
+                          (done.diagnostic.empty() ? "check terminal." : done.diagnostic));
         } else {
             std::cerr << "Error: " << opName << " failed with exit code " << done.proc.exitCode << ".\n";
+            const std::string& detail = !done.diagnostic.empty() ? done.diagnostic : done.lastOutputLine;
             setNotify(NotifyLevel::Error,
-                      std::string(opName) + " failed (exit code " + std::to_string(done.proc.exitCode) + ").");
+                      std::string(opName) + " failed (exit code " + std::to_string(done.proc.exitCode) + ")" +
+                          (detail.empty() ? "." : ": " + detail));
         }
     };
 
@@ -1008,16 +804,21 @@ int main(int argc, char* argv[]) {
             osdDirty = true;
         }
 
+        if (job.isRunning() && job.progressPercent() != shownJobProgress) {
+            shownJobProgress = job.progressPercent();
+            osdDirty = true;
+        }
+
         if (osdDirty) {
             std::string msg = buildOsdMessage(manager,
                                               activeMpvChapter,
-                                              unsavedChanges,
+                                              hasUnsavedChanges(),
                                               isMuted,
                                               playbackSpeed,
                                               job,
                                               notify,
                                               confirmAction,
-                                              opts,
+                                              confirmTarget,
                                               renameState,
                                               showHelp,
                                               showList);
@@ -1081,6 +882,7 @@ int main(int argc, char* argv[]) {
 
             if (!loaded.empty()) {
                 manager.replaceAll(std::move(loaded), false);
+                savedRevision = manager.revision();
                 std::cout << "Auto-loaded " << manager.chapters().size()
                           << " existing chapter(s) from source video.\n";
             }
@@ -1091,7 +893,6 @@ int main(int argc, char* argv[]) {
                 if (manager.mergeFromXML(opts.loadXml, xmlCount, err)) {
                     std::cout << "Loaded " << xmlCount << " chapter(s) from " << opts.loadXml << "\n";
                     if (xmlCount > 0) {
-                        unsavedChanges = true;
                         setNotify(NotifyLevel::Info,
                                   "Loaded " + std::to_string(xmlCount) + " chapters from XML");
                     }
@@ -1166,10 +967,14 @@ int main(int argc, char* argv[]) {
                     activeMpvChapter = static_cast<int>(*static_cast<int64_t*>(prop->data));
                     osdDirty = true;
                 } else if (name == "volume" && prop->format == MPV_FORMAT_DOUBLE) {
+                    // mpv reports the initial value right after observing; only toast real changes.
                     double vol = *static_cast<double*>(prop->data);
-                    char vbuf[48];
-                    std::snprintf(vbuf, sizeof(vbuf), "Volume: %.0f%%", vol);
-                    setNotify(NotifyLevel::Info, vbuf);
+                    if (lastVolume && std::abs(*lastVolume - vol) > 0.01) {
+                        char vbuf[48];
+                        std::snprintf(vbuf, sizeof(vbuf), "Volume: %.0f%%", vol);
+                        setNotify(NotifyLevel::Info, vbuf);
+                    }
+                    lastVolume = vol;
                 }
             }
         } else if (event->event_id == MPV_EVENT_CLIENT_MESSAGE) {
@@ -1180,10 +985,14 @@ int main(int argc, char* argv[]) {
 
             // Handle in-window rename input messages first.
             if (renameState.active) {
-                if (action == "rename-code" && msg->num_args >= 2) {
-                    uint32_t cp = static_cast<uint32_t>(std::strtoul(msg->args[1], nullptr, 10));
-                    if (renameState.buffer.size() < 120) {
-                        appendUtf8(renameState.buffer, cp);
+                if (action == "key-binding" && msg->num_args >= 5 &&
+                    std::string(msg->args[1]) == kRenameTextBinding) {
+                    // args: key-binding <name> <state> <key-name> <key-text> ...; ignore key-up events.
+                    if (msg->args[2][0] != 'u' && appendRenameText(renameState.buffer, msg->args[4])) {
+                        osdDirty = true;
+                    }
+                } else if (action == "rename-insert" && msg->num_args >= 2) {
+                    if (appendRenameText(renameState.buffer, msg->args[1])) {
                         osdDirty = true;
                     }
                 } else if (action == "rename-backspace") {
@@ -1195,22 +1004,24 @@ int main(int argc, char* argv[]) {
                 } else if (action == "rename-commit") {
                     if (manager.renameChapter(renameState.targetIndex, renameState.buffer)) {
                         syncChaptersToMpv(ctx, manager);
-                        unsavedChanges = true;
                         std::string finalTitle = manager.displayTitle(static_cast<size_t>(renameState.targetIndex));
                         std::cout << "Renamed chapter #" << (renameState.targetIndex + 1)
                                   << " to \"" << finalTitle << "\"\n";
                         setNotify(NotifyLevel::Success, "Renamed: \"" + finalTitle + "\"");
+                    } else {
+                        setNotify(NotifyLevel::Info, "Title unchanged.");
                     }
                     renameState.active = false;
-                    if (useKeybindApi) applyNormalKeybinds(ctx, renameKeys);
+                    setRenameInputActive(ctx, false);
                     osdDirty = true;
-                } else if (action == "rename-cancel") {
+                } else if (action == "rename-cancel" || action == "quit-app") {
                     renameState.active = false;
-                    if (useKeybindApi) applyNormalKeybinds(ctx, renameKeys);
+                    setRenameInputActive(ctx, false);
                     setNotify(NotifyLevel::Info, "Rename cancelled.");
                     osdDirty = true;
                 }
-                continue;
+                // A window-close request falls through to the normal quit handling below.
+                if (action != "quit-app") continue;
             }
 
             if (action != "jump-keyframe") {
@@ -1232,7 +1043,14 @@ int main(int argc, char* argv[]) {
                 osdDirty = true;
             }
 
-            if (action == "toggle-help") {
+            if (action == "dismiss") {
+                if (confirmAction != ConfirmAction::None || showHelp || showList) {
+                    confirmAction = ConfirmAction::None;
+                    showHelp = false;
+                    showList = false;
+                    osdDirty = true;
+                }
+            } else if (action == "toggle-help") {
                 showHelp = !showHelp;
                 if (showHelp) showList = false;
                 osdDirty = true;
@@ -1283,7 +1101,7 @@ int main(int argc, char* argv[]) {
                     setNotify(NotifyLevel::Warning, "Wait for remux/patch job to finish before quitting.");
                     continue;
                 }
-                if (unsavedChanges && confirmAction != ConfirmAction::Quit) {
+                if (hasUnsavedChanges() && confirmAction != ConfirmAction::Quit) {
                     confirmAction = ConfirmAction::Quit;
                     osdDirty = true;
                     std::cout << "\nWARNING: Unsaved chapter edits! Press Q again to quit, or S/X/P to save.\n";
@@ -1296,10 +1114,12 @@ int main(int argc, char* argv[]) {
                     setNotify(NotifyLevel::Warning, "Wait until the video finishes loading.");
                     continue;
                 }
-                manager.addChapter(pos);
+                if (!manager.addChapter(pos)) {
+                    setNotify(NotifyLevel::Info, "A chapter already exists at " + formatTimeDisplay(pos) + ".");
+                    continue;
+                }
                 syncChaptersToMpv(ctx, manager);
                 activeMpvChapter = manager.findActiveChapterIndex(pos);
-                unsavedChanges = true;
                 osdDirty = true;
                 std::cout << "Chapter created at " << formatTimeDisplay(pos)
                           << " (Total: " << manager.chapters().size() << ")\n";
@@ -1320,7 +1140,6 @@ int main(int argc, char* argv[]) {
                 if (manager.removeNearestChapter(pos, kRemoveToleranceSec, removed)) {
                     syncChaptersToMpv(ctx, manager);
                     activeMpvChapter = manager.findActiveChapterIndex(pos);
-                    unsavedChanges = true;
                     osdDirty = true;
                     std::cout << "Removed chapter at " << formatTimeDisplay(removed.time) << "\n";
                     setNotify(NotifyLevel::Success,
@@ -1340,14 +1159,24 @@ int main(int argc, char* argv[]) {
                     continue;
                 }
                 std::string label = manager.displayTitle(static_cast<size_t>(idx));
-                if (manager.moveChapter(idx, pos)) {
-                    syncChaptersToMpv(ctx, manager);
-                    activeMpvChapter = manager.findActiveChapterIndex(pos);
-                    unsavedChanges = true;
-                    osdDirty = true;
-                    std::cout << "Moved \"" << label << "\" to " << formatTimeDisplay(pos) << "\n";
-                    setNotify(NotifyLevel::Success,
-                              "Moved \"" + label + "\" to " + formatTimeDisplay(pos));
+                switch (manager.moveChapter(idx, pos)) {
+                    case ChapterManager::MoveResult::Moved:
+                        syncChaptersToMpv(ctx, manager);
+                        activeMpvChapter = manager.findActiveChapterIndex(pos);
+                        osdDirty = true;
+                        std::cout << "Moved \"" << label << "\" to " << formatTimeDisplay(pos) << "\n";
+                        setNotify(NotifyLevel::Success,
+                                  "Moved \"" + label + "\" to " + formatTimeDisplay(pos));
+                        break;
+                    case ChapterManager::MoveResult::Unchanged:
+                        setNotify(NotifyLevel::Info, "\"" + label + "\" is already at this position.");
+                        break;
+                    case ChapterManager::MoveResult::Collision:
+                        setNotify(NotifyLevel::Warning,
+                                  "Another chapter already exists at " + formatTimeDisplay(pos) + ".");
+                        break;
+                    case ChapterManager::MoveResult::InvalidIndex:
+                        break;
                 }
             } else if (action == "rename-chapter") {
                 double pos = 0.0;
@@ -1360,28 +1189,13 @@ int main(int argc, char* argv[]) {
                     setNotify(NotifyLevel::Warning, "No chapter selected/nearby to rename.");
                     continue;
                 }
-                if (useKeybindApi) {
-                    int pauseVal = 1;
-                    mpv_set_property(ctx, "pause", MPV_FORMAT_FLAG, &pauseVal);
-                    renameState.active = true;
-                    renameState.targetIndex = idx;
-                    renameState.buffer = manager.chapters()[static_cast<size_t>(idx)].title;
-                    applyRenameKeybinds(ctx, renameKeys);
-                    osdDirty = true;
-                } else if (isStdinInteractive()) {
-                    std::cout << "Enter new title for Chapter #" << (idx + 1)
-                              << " (blank for auto-name): " << std::flush;
-                    std::string line;
-                    if (std::getline(std::cin, line)) {
-                        manager.renameChapter(idx, line);
-                        syncChaptersToMpv(ctx, manager);
-                        unsavedChanges = true;
-                        setNotify(NotifyLevel::Success,
-                                  "Renamed: \"" + manager.displayTitle(static_cast<size_t>(idx)) + "\"");
-                    }
-                } else {
-                    setNotify(NotifyLevel::Warning, "Interactive rename requires libmpv >= 2.0 or TTY.");
-                }
+                int pauseVal = 1;
+                mpv_set_property(ctx, "pause", MPV_FORMAT_FLAG, &pauseVal);
+                renameState.active = true;
+                renameState.targetIndex = idx;
+                renameState.buffer = manager.chapters()[static_cast<size_t>(idx)].title;
+                setRenameInputActive(ctx, true);
+                osdDirty = true;
             } else if (action == "undo") {
                 if (manager.undo()) {
                     syncChaptersToMpv(ctx, manager);
@@ -1389,7 +1203,6 @@ int main(int argc, char* argv[]) {
                     if (getCurrentTimePos(ctx, pos)) {
                         activeMpvChapter = manager.findActiveChapterIndex(pos);
                     }
-                    unsavedChanges = true;
                     setNotify(NotifyLevel::Info, "Undid last chapter edit.");
                 } else {
                     setNotify(NotifyLevel::Info, "Nothing to undo.");
@@ -1401,7 +1214,6 @@ int main(int argc, char* argv[]) {
                     if (getCurrentTimePos(ctx, pos)) {
                         activeMpvChapter = manager.findActiveChapterIndex(pos);
                     }
-                    unsavedChanges = true;
                     setNotify(NotifyLevel::Info, "Redid chapter edit.");
                 } else {
                     setNotify(NotifyLevel::Info, "Nothing to redo.");
@@ -1446,6 +1258,7 @@ int main(int argc, char* argv[]) {
                 if (exists && !opts.overwrite && !xmlOwnedBySession &&
                     confirmAction != ConfirmAction::OverwriteXml) {
                     confirmAction = ConfirmAction::OverwriteXml;
+                    confirmTarget = quoteFileName(opts.chaptersXml);
                     osdDirty = true;
                     continue;
                 }
@@ -1460,6 +1273,7 @@ int main(int argc, char* argv[]) {
                 }
                 int loadedCount = 0;
                 std::string err;
+                const uint64_t revisionBefore = manager.revision();
                 if (!manager.mergeFromXML(sourceXml, loadedCount, err)) {
                     std::cerr << "Error: " << err << "\n";
                     setNotify(NotifyLevel::Error, err);
@@ -1470,13 +1284,16 @@ int main(int argc, char* argv[]) {
                 if (getCurrentTimePos(ctx, pos)) {
                     activeMpvChapter = manager.findActiveChapterIndex(pos);
                 }
-                if (loadedCount > 0) {
-                    unsavedChanges = true;
-                }
                 std::cout << "Merged " << loadedCount << " chapter(s) from " << sourceXml << "\n";
-                setNotify(NotifyLevel::Success,
-                          "Merged " + std::to_string(loadedCount) + " chapters from " +
-                              std::filesystem::path(sourceXml).filename().string());
+                if (manager.revision() == revisionBefore) {
+                    setNotify(NotifyLevel::Info,
+                              loadedCount > 0 ? "All chapters from " + quoteFileName(sourceXml) + " already present."
+                                              : "No chapters found in " + quoteFileName(sourceXml) + ".");
+                } else {
+                    setNotify(NotifyLevel::Success,
+                              "Merged " + std::to_string(loadedCount) + " chapters from " +
+                                  std::filesystem::path(sourceXml).filename().string());
+                }
             } else if (action == "export-and-remux") {
                 if (!mkvmergeExec) {
                     setNotify(NotifyLevel::Error, "mkvmerge not found! Install MKVToolNix or press S for XML.");
@@ -1487,31 +1304,49 @@ int main(int argc, char* argv[]) {
                     continue;
                 }
 
+                const bool zeroChapters = manager.chapters().empty();
                 std::error_code ec;
-                bool mkvExists = std::filesystem::exists(opts.outputMkv, ec);
-                if (mkvExists && !opts.overwrite && !mkvOwnedBySession &&
-                    confirmAction != ConfirmAction::OverwriteMkv) {
+                const bool mkvNeedsConfirm = std::filesystem::exists(opts.outputMkv, ec) &&
+                                             !opts.overwrite && !mkvOwnedBySession;
+                // X also saves the XML, so an existing foreign XML needs the same confirmation as S.
+                const bool xmlNeedsConfirm = !zeroChapters && std::filesystem::exists(opts.chaptersXml, ec) &&
+                                             !opts.overwrite && !xmlOwnedBySession;
+                if ((mkvNeedsConfirm || xmlNeedsConfirm) && confirmAction != ConfirmAction::OverwriteMkv) {
                     confirmAction = ConfirmAction::OverwriteMkv;
+                    if (mkvNeedsConfirm && xmlNeedsConfirm) {
+                        confirmTarget = quoteFileName(opts.outputMkv) + " and " + quoteFileName(opts.chaptersXml);
+                    } else {
+                        confirmTarget = quoteFileName(mkvNeedsConfirm ? opts.outputMkv : opts.chaptersXml);
+                    }
                     osdDirty = true;
                     continue;
                 }
                 confirmAction = ConfirmAction::None;
 
-                const bool zeroChapters = manager.chapters().empty();
                 std::vector<std::string> cmd;
+                std::filesystem::path snapshotXml;
                 if (zeroChapters) {
                     cmd = {*mkvmergeExec, "-o", opts.outputMkv, "--no-chapters", opts.inputFile};
                 } else {
                     if (!performSaveXml(false)) {
                         continue;
                     }
+                    // mkvmerge reads a private snapshot, so pressing S during the remux can't
+                    // change or truncate the file it is reading.
+                    snapshotXml = makeTempFilePath("chapter_editor_remux_", ".xml");
+                    std::string err;
+                    if (!exportXML(manager.chapters(), snapshotXml.string(), opts.defaultLang, err)) {
+                        setNotify(NotifyLevel::Error, err);
+                        continue;
+                    }
                     cmd = {*mkvmergeExec, "-o", opts.outputMkv,
-                           "--chapters", opts.chaptersXml,
+                           "--chapters", snapshotXml.string(),
                            "--no-chapters", opts.inputFile};
                 }
 
                 std::cout << "Starting background remux to '" << opts.outputMkv << "'...\n";
-                if (job.start(ctx, JobKind::Remux, std::move(cmd), opts.outputMkv, zeroChapters)) {
+                if (job.start(ctx, JobKind::Remux, std::move(cmd), opts.outputMkv, zeroChapters,
+                              manager.revision(), snapshotXml)) {
                     setNotify(NotifyLevel::Info,
                               zeroChapters ? "Remuxing chapter-free MKV..."
                                            : "Remuxing MKV in background...");
@@ -1542,9 +1377,7 @@ int main(int argc, char* argv[]) {
                 if (zeroChapters) {
                     cmd = {*mkvpropeditExec, opts.inputFile, "--chapters", ""};
                 } else {
-                    std::error_code ec;
-                    tmpXml = std::filesystem::temp_directory_path(ec) /
-                             ("chapter_editor_patch_" + std::to_string(currentPid()) + ".xml");
+                    tmpXml = makeTempFilePath("chapter_editor_patch_", ".xml");
                     std::string err;
                     if (!exportXML(manager.chapters(), tmpXml.string(), opts.defaultLang, err)) {
                         setNotify(NotifyLevel::Error, err);
@@ -1554,7 +1387,8 @@ int main(int argc, char* argv[]) {
                 }
 
                 std::cout << "Starting background in-place patch on '" << opts.inputFile << "'...\n";
-                if (job.start(ctx, JobKind::Patch, std::move(cmd), opts.inputFile, zeroChapters, tmpXml)) {
+                if (job.start(ctx, JobKind::Patch, std::move(cmd), opts.inputFile, zeroChapters,
+                              manager.revision(), tmpXml)) {
                     setNotify(NotifyLevel::Info,
                               zeroChapters ? "Removing chapters in-place..."
                                            : "Patching chapters in-place...");
@@ -1570,6 +1404,10 @@ int main(int argc, char* argv[]) {
     }
 
     mpv_terminate_destroy(ctx);
+    if (hasUnsavedChanges()) {
+        std::cerr << "Warning: Exiting with unsaved chapter edits (" << manager.chapters().size()
+                  << " chapter(s) not written to disk).\n";
+    }
     std::cout << "Exiting Chapter Editor cleanly.\n";
     return exitCode;
 }

@@ -1,9 +1,11 @@
 #include "chapters.hpp"
+#include "process.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -357,16 +359,17 @@ bool parseTime(const std::string& timeStr, double& outSeconds) {
     int64_t secs = 0;
     if (sIntStr.size() > 2 || !parseUnsignedBounded(sIntStr, 59, secs)) return false;
 
-    double frac = 0.0;
-    double scale = 0.1;
-    for (char c : sFracStr) {
-        frac += static_cast<double>(c - '0') * scale;
-        scale *= 0.1;
+    // Parse the fraction as integer nanoseconds (digits beyond 9 are below Matroska precision
+    // and are truncated) and divide once, avoiding accumulated floating-point error.
+    int64_t fracNs = 0;
+    for (size_t i = 0; i < 9; ++i) {
+        fracNs = fracNs * 10 + (i < sFracStr.size() ? (sFracStr[i] - '0') : 0);
     }
 
     outSeconds = static_cast<double>(hours) * 3600.0 +
                  static_cast<double>(mins) * 60.0 +
-                 static_cast<double>(secs) + frac;
+                 static_cast<double>(secs) +
+                 static_cast<double>(fracNs) / 1000000000.0;
     return true;
 }
 
@@ -515,41 +518,62 @@ bool exportXML(const std::vector<Chapter>& chapters,
         return false;
     }
 
-    std::ofstream out(filename, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        errorMsg = "Failed to open '" + filename + "' for writing.";
-        return false;
+    std::error_code ec;
+    std::filesystem::path target(filename);
+    // Replace the file a symlink points to rather than the link itself.
+    if (std::filesystem::is_symlink(target, ec)) {
+        std::filesystem::path resolved = std::filesystem::canonical(target, ec);
+        if (!ec) target = resolved;
     }
+    std::filesystem::path tmpPath = target;
+    tmpPath += ".tmp-" + randomToken();
 
     const std::string fallbackLang = defaultLang.empty() ? "eng" : defaultLang;
-
-    out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-    out << "<Chapters>\n"
-        << "  <EditionEntry>\n"
-        << "    <EditionFlagDefault>1</EditionFlagDefault>\n"
-        << "    <EditionUID>1</EditionUID>\n";
-
-    for (size_t i = 0; i < chapters.size(); ++i) {
-        std::string title = chapters[i].title;
-        if (title.empty()) {
-            title = "Chapter " + std::to_string(i + 1);
+    {
+        std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            errorMsg = "Failed to open '" + filename + "' for writing.";
+            return false;
         }
-        const std::string& lang = chapters[i].language.empty() ? fallbackLang : chapters[i].language;
 
-        out << "    <ChapterAtom>\n";
-        out << "      <ChapterTimeStart>" << formatTimeXML(chapters[i].time) << "</ChapterTimeStart>\n";
-        out << "      <ChapterDisplay>\n";
-        out << "        <ChapterString>" << xmlEscape(title) << "</ChapterString>\n";
-        out << "        <ChapterLanguage>" << xmlEscape(lang) << "</ChapterLanguage>\n";
-        out << "      </ChapterDisplay>\n";
-        out << "    </ChapterAtom>\n";
+        out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+        out << "<Chapters>\n"
+            << "  <EditionEntry>\n"
+            << "    <EditionFlagDefault>1</EditionFlagDefault>\n"
+            << "    <EditionUID>1</EditionUID>\n";
+
+        for (size_t i = 0; i < chapters.size(); ++i) {
+            std::string title = chapters[i].title;
+            if (title.empty()) {
+                title = "Chapter " + std::to_string(i + 1);
+            }
+            const std::string& lang = chapters[i].language.empty() ? fallbackLang : chapters[i].language;
+
+            out << "    <ChapterAtom>\n";
+            out << "      <ChapterTimeStart>" << formatTimeXML(chapters[i].time) << "</ChapterTimeStart>\n";
+            out << "      <ChapterDisplay>\n";
+            out << "        <ChapterString>" << xmlEscape(title) << "</ChapterString>\n";
+            out << "        <ChapterLanguage>" << xmlEscape(lang) << "</ChapterLanguage>\n";
+            out << "      </ChapterDisplay>\n";
+            out << "    </ChapterAtom>\n";
+        }
+
+        out << "  </EditionEntry>\n</Chapters>\n";
+        out.flush();
+        out.close();
+
+        if (out.fail()) {
+            std::filesystem::remove(tmpPath, ec);
+            errorMsg = "I/O error while writing '" + filename + "'.";
+            return false;
+        }
     }
 
-    out << "  </EditionEntry>\n</Chapters>\n";
-    out.flush();
-
-    if (!out.good()) {
-        errorMsg = "I/O error while writing '" + filename + "'.";
+    std::filesystem::rename(tmpPath, target, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmpPath, ignored);
+        errorMsg = "Failed to replace '" + filename + "': " + ec.message();
         return false;
     }
     return true;
@@ -642,23 +666,30 @@ std::string escapeMpvOsdText(const std::string& text) {
     return out;
 }
 
-void ChapterManager::pushUndoState() {
-    undoStack_.push_back(chapters_);
+bool ChapterManager::commit(std::vector<Chapter> next) {
+    if (next == chapters_) {
+        return false;
+    }
+    undoStack_.push_back({std::move(chapters_), revision_});
     if (undoStack_.size() > kMaxUndoHistory) {
         undoStack_.erase(undoStack_.begin());
     }
     redoStack_.clear();
+    chapters_ = std::move(next);
+    revision_ = nextRevision_++;
+    return true;
 }
 
 void ChapterManager::replaceAll(std::vector<Chapter> next, bool recordUndo) {
     sanitizeChapters(next);
     if (recordUndo) {
-        pushUndoState();
-    } else {
-        undoStack_.clear();
-        redoStack_.clear();
+        commit(std::move(next));
+        return;
     }
+    undoStack_.clear();
+    redoStack_.clear();
     chapters_ = std::move(next);
+    revision_ = nextRevision_++;
 }
 
 std::string ChapterManager::displayTitle(size_t index) const {
@@ -698,30 +729,45 @@ int ChapterManager::findNearestChapterIndex(double timeSec, double maxDistance) 
     return -1;
 }
 
-void ChapterManager::addChapter(double timeSec, const std::string& title, const std::string& lang) {
-    pushUndoState();
-    std::string cleanTitle = isGenericChapterTitle(title) ? "" : title;
-    chapters_.push_back({clampNonNegativeSeconds(timeSec), cleanTitle, lang});
-    sanitizeChapters(chapters_);
+bool ChapterManager::addChapter(double timeSec, const std::string& title, const std::string& lang) {
+    const double t = clampNonNegativeSeconds(timeSec);
+    if (findNearestChapterIndex(t, kChapterDedupToleranceSec) >= 0) {
+        return false;
+    }
+    std::vector<Chapter> next = chapters_;
+    next.push_back({t, isGenericChapterTitle(title) ? "" : title, lang});
+    sanitizeChapters(next);
+    return commit(std::move(next));
 }
 
 bool ChapterManager::removeNearestChapter(double timeSec, double tolerance, Chapter& removedOut) {
     int idx = findNearestChapterIndex(timeSec, tolerance);
     if (idx < 0) return false;
-    pushUndoState();
-    removedOut = chapters_[static_cast<size_t>(idx)];
-    chapters_.erase(chapters_.begin() + idx);
-    return true;
+    std::vector<Chapter> next = chapters_;
+    removedOut = next[static_cast<size_t>(idx)];
+    next.erase(next.begin() + idx);
+    return commit(std::move(next));
 }
 
-bool ChapterManager::moveChapter(int index, double newTime) {
+ChapterManager::MoveResult ChapterManager::moveChapter(int index, double newTime) {
     if (index < 0 || static_cast<size_t>(index) >= chapters_.size()) {
-        return false;
+        return MoveResult::InvalidIndex;
     }
-    pushUndoState();
-    chapters_[static_cast<size_t>(index)].time = clampNonNegativeSeconds(newTime);
-    sanitizeChapters(chapters_);
-    return true;
+    const size_t idx = static_cast<size_t>(index);
+    const double t = clampNonNegativeSeconds(newTime);
+    if (std::abs(chapters_[idx].time - t) < 1e-6) {
+        return MoveResult::Unchanged;
+    }
+    for (size_t i = 0; i < chapters_.size(); ++i) {
+        if (i != idx && std::abs(chapters_[i].time - t) < kChapterDedupToleranceSec) {
+            return MoveResult::Collision;
+        }
+    }
+    std::vector<Chapter> next = chapters_;
+    next[idx].time = t;
+    sanitizeChapters(next);
+    commit(std::move(next));
+    return MoveResult::Moved;
 }
 
 bool ChapterManager::renameChapter(int index, const std::string& newTitle) {
@@ -729,13 +775,9 @@ bool ChapterManager::renameChapter(int index, const std::string& newTitle) {
         return false;
     }
     const std::string trimmed = trimAscii(newTitle);
-    const std::string normalized = isGenericChapterTitle(trimmed) ? "" : trimmed;
-    if (chapters_[static_cast<size_t>(index)].title == normalized) {
-        return true;
-    }
-    pushUndoState();
-    chapters_[static_cast<size_t>(index)].title = normalized;
-    return true;
+    std::vector<Chapter> next = chapters_;
+    next[static_cast<size_t>(index)].title = isGenericChapterTitle(trimmed) ? "" : trimmed;
+    return commit(std::move(next));
 }
 
 bool ChapterManager::mergeFromXML(const std::string& filename, int& loadedCount, std::string& errorMsg) {
@@ -743,25 +785,24 @@ bool ChapterManager::mergeFromXML(const std::string& filename, int& loadedCount,
     if (!loadXML(merged, filename, loadedCount, errorMsg)) {
         return false;
     }
-    if (loadedCount > 0) {
-        pushUndoState();
-        chapters_ = std::move(merged);
-    }
+    commit(std::move(merged));
     return true;
 }
 
 bool ChapterManager::undo() {
     if (undoStack_.empty()) return false;
-    redoStack_.push_back(std::move(chapters_));
-    chapters_ = std::move(undoStack_.back());
+    redoStack_.push_back({std::move(chapters_), revision_});
+    chapters_ = std::move(undoStack_.back().chapters);
+    revision_ = undoStack_.back().revision;
     undoStack_.pop_back();
     return true;
 }
 
 bool ChapterManager::redo() {
     if (redoStack_.empty()) return false;
-    undoStack_.push_back(std::move(chapters_));
-    chapters_ = std::move(redoStack_.back());
+    undoStack_.push_back({std::move(chapters_), revision_});
+    chapters_ = std::move(redoStack_.back().chapters);
+    revision_ = redoStack_.back().revision;
     redoStack_.pop_back();
     return true;
 }
