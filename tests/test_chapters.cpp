@@ -1,5 +1,5 @@
 #include "chapters.hpp"
-#include "cli.hpp"
+#include "keyframes.hpp"
 #include "process.hpp"
 
 #include <cmath>
@@ -317,62 +317,35 @@ void testMergeAndAtomicExport() {
     std::filesystem::remove_all(dir, ec);
 }
 
-void testCliParsing() {
-    auto parse = [](std::vector<std::string> args, CliOptions& opts, std::string& err) {
-        std::vector<char*> argv;
-        static std::string prog = "chapter-editor";
-        argv.push_back(prog.data());
-        for (auto& a : args) argv.push_back(a.data());
-        return parseArgs(static_cast<int>(argv.size()), argv.data(), opts, err);
-    };
-
-    CliOptions opts;
-    std::string err;
-    CHECK(parse({"dir/movie.mkv"}, opts, err));
-    CHECK_EQ(opts.outputMkv, (std::filesystem::path("dir") / "movie_chaptered.mkv").string());
-    CHECK_EQ(opts.chaptersXml, (std::filesystem::path("dir") / "movie_chapters.xml").string());
-    CHECK(!opts.explicitChaptersXml);
-
-    opts = CliOptions{};
-    CHECK(parse({"-o", "out.mkv", "-c", "c.xml", "--lang", "ger", "--overwrite", "--", "-dash.mkv"}, opts, err));
-    CHECK_EQ(opts.inputFile, std::string("-dash.mkv"));
-    CHECK_EQ(opts.outputMkv, std::string("out.mkv"));
-    CHECK_EQ(opts.defaultLang, std::string("ger"));
-    CHECK(opts.overwrite && opts.explicitChaptersXml);
-
-    opts = CliOptions{};
-    CHECK(!parse({}, opts, err));
-    CHECK(!parse({"a.mkv", "b.mkv"}, opts, err));
-    opts = CliOptions{};
-    CHECK(!parse({"--bogus", "a.mkv"}, opts, err));
-    opts = CliOptions{};
-    CHECK(!parse({"a.mkv", "-o"}, opts, err));
-
-    // Output paths that would clobber the source video are rejected.
+void testPathsAndKeyframeHelpers() {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() /
-                                      ("chapter_editor_cli_" + randomToken());
+                                      ("chapter_editor_paths_" + randomToken());
     std::filesystem::create_directories(dir);
-    const std::string video = (dir / "v.mkv").string();
-    { std::ofstream(video) << "x"; }
+    const std::string video = pathToUtf8(dir / "v.mkv");
+    { std::ofstream(pathFromUtf8(video)) << "x"; }
+    CHECK(pathsReferToSameFile(video, pathToUtf8(dir / "." / "v.mkv")));
+    CHECK(pathsReferToSameFile(pathToUtf8(dir / "new.mkv"), pathToUtf8(dir / "sub" / ".." / "new.mkv")));
+    CHECK(!pathsReferToSameFile(video, pathToUtf8(dir / "v_chaptered.mkv")));
 
-    opts = CliOptions{};
-    CHECK(parse({video}, opts, err));
-    CHECK(validateOutputPaths(opts, err));
-
-    opts = CliOptions{};
-    CHECK(parse({"-c", video, video}, opts, err));
-    CHECK(!validateOutputPaths(opts, err));
-
-    opts = CliOptions{};
-    CHECK(parse({"-o", (dir / "." / "v.mkv").string(), video}, opts, err));
-    CHECK(!validateOutputPaths(opts, err));
-
-    opts = CliOptions{};
-    CHECK(parse({"-o", (dir / "same").string(), "-c", (dir / "same").string(), video}, opts, err));
-    CHECK(!validateOutputPaths(opts, err));
+    // Non-ASCII file names round-trip through the UTF-8 helpers.
+    const std::string unicodeName = pathToUtf8(dir / pathFromUtf8("Caf\xC3\xA9 \xE2\x98\x85.xml"));
+    std::vector<Chapter> chaps = {{1.0, "Ж", ""}};
+    std::string err;
+    CHECK(exportXML(chaps, unicodeName, "eng", err));
+    std::vector<Chapter> back;
+    int count = 0;
+    CHECK(loadXML(back, unicodeName, count, err));
+    CHECK_EQ(count, 1);
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+
+    const std::vector<double> kf = {0.0, 2.0, 4.0};
+    CHECK_EQ(nearestKeyframe(kf, 2.9), 2.0);
+    CHECK_EQ(nearestKeyframe(kf, 3.1), 4.0);
+    CHECK_EQ(nearestKeyframe(kf, 99.0), 4.0);
+    CHECK_EQ(nearestKeyframe(kf, -1.0), 0.0);
+    CHECK_EQ(nearestKeyframe({}, 1.5), 1.5);
 }
 
 void testProgressParsing() {
@@ -442,7 +415,7 @@ int main() {
     testChapterManagerAndOsdHelpers();
     testRevisionsAndNoOpEdits();
     testMergeAndAtomicExport();
-    testCliParsing();
+    testPathsAndKeyframeHelpers();
     testProgressParsing();
     testProcessExecution();
 

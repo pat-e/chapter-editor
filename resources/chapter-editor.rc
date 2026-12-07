@@ -1,0 +1,3 @@
+// Windows resources: embeds the application icon into chapter-editor.exe (Explorer, taskbar, shortcuts).
+// chapter-editor.ico is generated from chapter-editor.svg (sizes 16-256 px).
+IDI_ICON1 ICON "chapter-editor.ico"

@@ -10,7 +10,7 @@ cmake_install.cmake
 chapter-editor
 chapter-editor.exe
 
-# App-generated files
+# App-generated files (older CLI defaults)
 chapters.xml
 *_chapters.xml
 chaptered_output.mkv
@@ -25,3 +25,6 @@ Thumbs.db
 .idea/
 *.swp
 *~
+
+# Windows distribution folder (build_win.sh)
+dist/

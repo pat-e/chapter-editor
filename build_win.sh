@@ -40,7 +40,8 @@ deps_satisfied() {
     command -v ninja >/dev/null 2>&1 &&
     command -v clang++ >/dev/null 2>&1 &&
     command -v pkg-config >/dev/null 2>&1 &&
-    pkg-config --exists mpv >/dev/null 2>&1
+    pkg-config --exists mpv libavformat libavcodec libavutil >/dev/null 2>&1 &&
+    [ -f /clang64/lib/cmake/Qt6OpenGLWidgets/Qt6OpenGLWidgetsConfig.cmake ]
 }
 
 if [ "$SKIP_DEPS" -eq 1 ]; then
@@ -54,8 +55,11 @@ else
         mingw-w64-clang-x86_64-cmake \
         mingw-w64-clang-x86_64-ninja \
         mingw-w64-clang-x86_64-pkgconf \
-        mingw-w64-clang-x86_64-mpv \
-        mingw-w64-clang-x86_64-mkvtoolnix
+        mingw-w64-clang-x86_64-qt6-base \
+        mingw-w64-clang-x86_64-qt6-tools \
+        mingw-w64-clang-x86_64-qt6-svg \
+        mingw-w64-clang-x86_64-ffmpeg \
+        mingw-w64-clang-x86_64-mpv
 fi
 
 echo ""
@@ -69,16 +73,53 @@ echo ""
 echo "Running unit tests..."
 ctest --test-dir build --output-on-failure
 
-cp build/chapter-editor.exe ./chapter-editor.exe
+echo ""
+echo "Creating self-contained dist/ folder..."
+rm -rf dist
+mkdir -p dist
+cp build/chapter-editor.exe dist/
+
+# Qt plugins (platforms, styles, image formats) and Qt DLLs.
+WINDEPLOYQT=""
+for candidate in windeployqt6 windeployqt-qt6 windeployqt; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+        WINDEPLOYQT="$candidate"
+        break
+    fi
+done
+if [ -n "$WINDEPLOYQT" ]; then
+    "$WINDEPLOYQT" --release --no-translations --no-system-d3d-compiler --no-opengl-sw dist/chapter-editor.exe
+else
+    echo "Warning: windeployqt not found; Qt plugins were not copied. Install mingw-w64-clang-x86_64-qt6-tools."
+fi
+
+# Every other DLL from the MSYS2 prefix (libmpv, FFmpeg and their dependencies).
+copy_deps() {
+    ldd "$1" | awk '{print $3}' | grep -i '^/clang64/' | while read -r dll; do
+        local name
+        name="$(basename "$dll")"
+        if [ ! -f "dist/$name" ]; then
+            cp "$dll" dist/
+            copy_deps "$dll"
+        fi
+    done
+}
+copy_deps dist/chapter-editor.exe
+for plugin in dist/*/*.dll; do
+    [ -f "$plugin" ] && copy_deps "$plugin"
+done
 
 echo ""
 echo "=================================================="
 echo "  SUCCESS! Build complete."
 echo "=================================================="
 echo ""
-echo "You can now run the application from this terminal:"
-echo "  ./chapter-editor.exe /path/to/your/video.mkv"
+echo "The dist/ folder is self-contained: copy it anywhere and start"
+echo "dist/chapter-editor.exe from Explorer, or drag a video onto it."
 echo ""
-echo "Note: To run this .exe outside of the MSYS2 terminal, copy the required"
-echo "DLLs (such as libmpv-2.dll) from /clang64/bin into this folder."
-echo ""
+if ! command -v mkvmerge >/dev/null 2>&1 &&
+   [ ! -f "/c/Program Files/MKVToolNix/mkvmerge.exe" ]; then
+    echo "Note: MKVToolNix was not found. Install it from https://mkvtoolnix.download/"
+    echo "to export MKV files (saving chapter XML works without it)."
+    echo ""
+fi

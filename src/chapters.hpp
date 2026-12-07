@@ -92,6 +92,9 @@ public:
     // Returns false (and records nothing) if a chapter already exists at this time.
     bool addChapter(double timeSec, const std::string& title = "", const std::string& lang = "");
     bool removeNearestChapter(double timeSec, double tolerance, Chapter& removedOut);
+    bool removeChapterAt(int index);
+    // Removes all chapters (recorded as one undoable step).
+    bool clearAll();
     MoveResult moveChapter(int index, double newTime);
     // Returns true only if the stored title actually changed.
     bool renameChapter(int index, const std::string& newTitle);

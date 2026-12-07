@@ -519,7 +519,7 @@ bool exportXML(const std::vector<Chapter>& chapters,
     }
 
     std::error_code ec;
-    std::filesystem::path target(filename);
+    std::filesystem::path target = pathFromUtf8(filename);
     // Replace the file a symlink points to rather than the link itself.
     if (std::filesystem::is_symlink(target, ec)) {
         std::filesystem::path resolved = std::filesystem::canonical(target, ec);
@@ -585,7 +585,7 @@ bool loadXML(std::vector<Chapter>& chapters,
              std::string& errorMsg) {
     loadedCount = 0;
 
-    std::ifstream in(filename, std::ios::binary);
+    std::ifstream in(pathFromUtf8(filename), std::ios::binary);
     if (!in) {
         errorMsg = "Could not open '" + filename + "' to load chapters.";
         return false;
@@ -747,6 +747,19 @@ bool ChapterManager::removeNearestChapter(double timeSec, double tolerance, Chap
     removedOut = next[static_cast<size_t>(idx)];
     next.erase(next.begin() + idx);
     return commit(std::move(next));
+}
+
+bool ChapterManager::removeChapterAt(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= chapters_.size()) {
+        return false;
+    }
+    std::vector<Chapter> next = chapters_;
+    next.erase(next.begin() + index);
+    return commit(std::move(next));
+}
+
+bool ChapterManager::clearAll() {
+    return commit({});
 }
 
 ChapterManager::MoveResult ChapterManager::moveChapter(int index, double newTime) {

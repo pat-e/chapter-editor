@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=MKV Chapter Editor
+GenericName=Chapter Editor
+Comment=Visually edit Matroska chapters and export MKV or MKVToolNix chapter XML
+Exec=chapter-editor %f
+Icon=chapter-editor
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;Qt;
+MimeType=video/x-matroska;video/webm;video/mp4;video/quicktime;video/x-msvideo;video/mp2t;
+Keywords=mkv;matroska;chapters;mkvtoolnix;video;
+StartupWMClass=chapter-editor

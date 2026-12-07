@@ -13,6 +13,8 @@
 #else
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -98,6 +100,14 @@ std::wstring quoteWindowsArg(const std::wstring& arg) {
 
 } // namespace
 
+std::filesystem::path pathFromUtf8(const std::string& utf8) {
+    return std::filesystem::u8path(utf8);
+}
+
+std::string pathToUtf8(const std::filesystem::path& path) {
+    return path.u8string();
+}
+
 std::filesystem::path getExecutableDir() {
     std::error_code ec;
 #ifdef _WIN32
@@ -139,7 +149,8 @@ std::filesystem::path getExecutableDir() {
 
 ProcessResult runProcess(const std::vector<std::string>& args,
                          bool suppressOutput,
-                         const OutputLineCallback& onOutputLine) {
+                         const OutputLineCallback& onOutputLine,
+                         const std::atomic<bool>* cancelFlag) {
     ProcessResult result;
     if (args.empty() || args[0].empty()) {
         return result;
@@ -214,9 +225,25 @@ ProcessResult runProcess(const std::vector<std::string>& args,
     if (readPipe != INVALID_HANDLE_VALUE) {
         LineSplitter splitter(onOutputLine);
         char buf[4096];
-        DWORD n = 0;
-        while (ReadFile(readPipe, buf, sizeof(buf), &n, nullptr) && n > 0) {
-            splitter.feed(buf, n);
+        bool killed = false;
+        while (true) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr)) {
+                break;  // Broken pipe: the child exited and everything was read.
+            }
+            if (avail > 0) {
+                DWORD n = 0;
+                DWORD toRead = avail < sizeof(buf) ? avail : static_cast<DWORD>(sizeof(buf));
+                if (!ReadFile(readPipe, buf, toRead, &n, nullptr) || n == 0) break;
+                splitter.feed(buf, n);
+                continue;
+            }
+            if (cancelFlag && cancelFlag->load() && !killed) {
+                TerminateProcess(pi.hProcess, 1);
+                killed = true;
+                result.cancelled = true;
+            }
+            WaitForSingleObject(pi.hProcess, 50);
         }
         splitter.finish();
         CloseHandle(readPipe);
@@ -276,7 +303,20 @@ ProcessResult runProcess(const std::vector<std::string>& args,
     if (outPipe[0] >= 0) {
         LineSplitter splitter(onOutputLine);
         char buf[4096];
+        bool killed = false;
         while (true) {
+            if (cancelFlag && cancelFlag->load() && !killed) {
+                kill(pid, SIGTERM);
+                killed = true;
+                result.cancelled = true;
+            }
+            struct pollfd pfd{};
+            pfd.fd = outPipe[0];
+            pfd.events = POLLIN;
+            const int pr = poll(&pfd, 1, 200);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr < 0) break;
+            if (pr == 0) continue;
             ssize_t n = read(outPipe[0], buf, sizeof(buf));
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
@@ -319,9 +359,9 @@ std::optional<std::string> findToolExecutable(const std::string& toolName) {
             if (access(candidate.c_str(), X_OK) == 0)
 #endif
             {
-                ProcessResult res = runProcess({candidate.string(), "--version"}, true);
+                ProcessResult res = runProcess({pathToUtf8(candidate), "--version"}, true);
                 if (res.launched && res.exitCode == 0) {
-                    return candidate.string();
+                    return pathToUtf8(candidate);
                 }
             }
         }
@@ -331,6 +371,28 @@ std::optional<std::string> findToolExecutable(const std::string& toolName) {
     if (globalRes.launched && globalRes.exitCode == 0) {
         return toolName;
     }
+
+#ifdef _WIN32
+    // MKVToolNix's installer does not add itself to PATH.
+    for (const wchar_t* envName : {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"}) {
+        DWORD len = GetEnvironmentVariableW(envName, nullptr, 0);
+        if (len == 0) continue;
+        std::wstring value(len, L'\0');
+        len = GetEnvironmentVariableW(envName, value.data(), len);
+        value.resize(len);
+        std::filesystem::path base(value);
+        for (const auto& sub : {std::filesystem::path(L"MKVToolNix"),
+                                std::filesystem::path(L"Programs") / L"MKVToolNix"}) {
+            const std::filesystem::path candidate = base / sub / localName;
+            if (std::filesystem::is_regular_file(candidate, ec)) {
+                ProcessResult res = runProcess({pathToUtf8(candidate), "--version"}, true);
+                if (res.launched && res.exitCode == 0) {
+                    return pathToUtf8(candidate);
+                }
+            }
+        }
+    }
+#endif
 
     return std::nullopt;
 }
@@ -361,6 +423,25 @@ std::string randomToken() {
     char buf[17];
     std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(value));
     return std::string(buf);
+}
+
+bool pathsReferToSameFile(const std::string& a, const std::string& b) {
+    std::error_code ec;
+    const std::filesystem::path pa = pathFromUtf8(a);
+    const std::filesystem::path pb = pathFromUtf8(b);
+    if (std::filesystem::exists(pa, ec) && std::filesystem::exists(pb, ec)) {
+        // Handles hard links, symlinks and case-insensitive filesystems.
+        bool same = std::filesystem::equivalent(pa, pb, ec);
+        if (!ec) return same;
+    }
+    std::error_code ecA;
+    std::error_code ecB;
+    const std::filesystem::path ca = std::filesystem::weakly_canonical(pa, ecA);
+    const std::filesystem::path cb = std::filesystem::weakly_canonical(pb, ecB);
+    if (ecA || ecB) {
+        return pa.lexically_normal() == pb.lexically_normal();
+    }
+    return ca == cb;
 }
 
 std::filesystem::path makeTempFilePath(const std::string& prefix, const std::string& extension) {
